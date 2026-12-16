@@ -1,0 +1,10 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# Personal data: settings, saved lyrics, timing offsets
+data/
+
+# Lyrics files are copyrighted, never upload them
+*.lrc

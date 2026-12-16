@@ -1,0 +1,744 @@
+"""HumAlong: drop a song, or play one in Spotify / YouTube, and sing along.
+
+Lyrics come from (in order): a .lrc file next to the song, HumAlong's own cache, LRCLIB,
+and finally Whisper writing them out of the song itself (dropped files only).
+
+Hotkeys (work from any app): Ctrl+Alt+L show/hide the floating bar,
+Ctrl+Alt+[ lyrics earlier, Ctrl+Alt+] lyrics later.
+"""
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+                               QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+                               QPushButton, QSlider, QVBoxLayout, QWidget, QAbstractItemView)
+
+from floating_bar import FloatingBar
+from lookup import (AUDIO_EXTS, cache_load, cache_save, clean_title, read_tags, search_lrclib,
+                    sidecar_lrc, song_key)
+from lrc import index_at, is_latin_only, parse_lrc, to_lrc
+from romanize import romanize_lines
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+SETTINGS_FILE = DATA / "settings.json"
+DEFAULTS = {"bar_visible": True, "bar_x": None, "bar_y": None, "bar_font": 16, "bar_width": 620,
+            "roman": False, "volume": 80, "auto_transcribe": True, "geometry": None,
+            "font": "Segoe UI", "lyrics_size": 12, "bar_colour": "auto", "bar_backdrop": False,
+            "settings_version": 2}
+# Fonts that come with Windows. Tamil/Hindi letters fall back to Nirmala UI automatically.
+FONTS = ["Segoe UI", "Bahnschrift", "Calibri", "Georgia", "Verdana", "Trebuchet MS",
+         "Nirmala UI", "Comic Sans MS", "Cascadia Code"]
+OFFSET_STEP = 0.25
+
+STYLE = """
+QWidget { background: #14141b; color: #e8e8ee; font-family: 'Segoe UI'; font-size: 9.5pt; }
+QComboBox { background: #23232e; border: 1px solid #33333f; border-radius: 8px; padding: 5px 10px; }
+QPushButton { background: #23232e; border: 1px solid #33333f; border-radius: 8px; padding: 5px 10px; }
+QPushButton:hover { background: #2d2d3a; }
+QPushButton:checked { background: #4b3fb0; border-color: #6a5cf0; }
+QPushButton:disabled { color: #666; }
+QListWidget { border: none; background: #14141b; outline: 0; }
+QListWidget::item { padding: 4px; border: none; }
+QListWidget::item:selected { background: transparent; }
+QSlider::groove:horizontal { height: 4px; background: #33333f; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #6a5cf0; border-radius: 2px; }
+QSlider::handle:horizontal { background: #ffd54a; width: 12px; margin: -5px 0; border-radius: 6px; }
+QLabel#source { color: #9a9ab0; }
+QLabel#status { color: #9a9ab0; font-size: 9.5pt; }
+"""
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if saved.get("settings_version", 1) < 2:          # v1 text was too big: take the new sizes
+            for k in ("bar_font", "bar_width", "geometry"):
+                saved.pop(k, None)
+            saved["settings_version"] = 2
+        s.update(saved)
+    except Exception:
+        pass
+    return s
+
+
+class HumAlong(QMainWindow):
+    ui_event = Signal(int, str, object)       # (request id, kind, payload) from worker threads
+    hk_bar = Signal()
+    hk_earlier = Signal()
+    hk_later = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.settings = load_settings()
+        self.setWindowTitle("HumAlong")
+        icon = ROOT / "icon.ico"
+        if icon.exists():
+            self.setWindowIcon(QIcon(str(icon)))
+        self.setAcceptDrops(True)
+        self.resize(620, 560)
+
+        # state
+        self.mode = "file"            # "file" or "follow"
+        self.req = 0                  # bumps on every new song; stale worker results are ignored
+        self.lines, self.times, self.roman = [], [], None
+        self.key, self.offset, self.cur_index = None, 0.0, -2
+        self.file_path, self.file_info = None, None
+        self.track_key = None
+        self.np_base_pos, self.np_base_at, self.np_playing = 0.0, time.monotonic(), False
+        self.np_thread = None
+        self.dragging_slider = False
+
+        self._build_ui()
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.audio.setVolume(self.settings["volume"] / 100)
+        self.player.setAudioOutput(self.audio)
+        self.player.durationChanged.connect(lambda d: self.slider.setRange(0, max(0, d)))
+        self.player.playbackStateChanged.connect(self._update_play_button)
+        self.player.errorOccurred.connect(lambda _e, msg: self.set_status(f"Can't play this file: {msg}"))
+
+        self.bar = FloatingBar(self.settings["bar_font"], self.settings["bar_width"], self.settings["font"],
+                               self.settings["bar_colour"], self.settings["bar_backdrop"])
+        self.bar.moved.connect(self._bar_moved)
+        self.bar.hidden_by_user.connect(lambda: self._set_bar(False))
+        self.bar.style_changed.connect(self._bar_style)
+        self.bar.look_changed.connect(self._bar_look)
+        if self.settings["bar_x"] is not None:
+            self.bar.move(QPoint(self.settings["bar_x"], self.settings["bar_y"]))
+        else:
+            scr = QApplication.primaryScreen().availableGeometry()
+            self.bar.move(scr.center().x() - self.bar.width() // 2, scr.bottom() - 190)
+        self._set_bar(self.settings["bar_visible"])
+
+        self.ui_event.connect(self.on_event)
+        self.hk_bar.connect(lambda: self._set_bar(not self.bar.isVisible()))
+        self.hk_earlier.connect(lambda: self.nudge(-OFFSET_STEP))
+        self.hk_later.connect(lambda: self.nudge(OFFSET_STEP))
+        self._start_hotkeys()
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(50)
+        self.show_message("Drop a song here  ·  or press  🎧 Follow  for Spotify / YouTube")
+        geo = self.settings.get("geometry")
+        if geo:
+            try:
+                self.restoreGeometry(bytes.fromhex(geo))
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        root = QWidget()
+        v = QVBoxLayout(root)
+        v.setContentsMargins(14, 12, 14, 10)
+        v.setSpacing(8)
+
+        top = QHBoxLayout()
+        self.open_btn = QPushButton("📂  Open song")
+        self.open_btn.clicked.connect(self.pick_file)
+        self.follow_btn = QPushButton("🎧  Follow Spotify / YouTube")
+        self.follow_btn.setCheckable(True)
+        self.follow_btn.toggled.connect(self.set_follow)
+        self.bar_btn = QPushButton("🪟  Floating bar")
+        self.bar_btn.setCheckable(True)
+        self.bar_btn.toggled.connect(self._set_bar)
+        self.font_box = QComboBox()
+        self.font_box.setToolTip("Lyrics font")
+        installed = set(QFontDatabase.families())
+        fonts = [f for f in FONTS if f in installed] or ["Segoe UI"]
+        self.font_box.addItems(fonts)
+        if self.settings["font"] in fonts:
+            self.font_box.setCurrentText(self.settings["font"])
+        for i, f in enumerate(fonts):
+            self.font_box.setItemData(i, QFont(f, 10), Qt.FontRole)     # each name in its own font
+        self.font_box.currentTextChanged.connect(self.set_font)
+        smaller = QPushButton("A−")
+        smaller.setToolTip("Smaller lyrics")
+        smaller.clicked.connect(lambda: self.set_size(-1))
+        bigger = QPushButton("A+")
+        bigger.setToolTip("Bigger lyrics")
+        bigger.clicked.connect(lambda: self.set_size(1))
+        top.addWidget(self.open_btn)
+        top.addWidget(self.follow_btn)
+        top.addStretch(1)
+        top.addWidget(self.font_box)
+        top.addWidget(smaller)
+        top.addWidget(bigger)
+        top.addWidget(self.bar_btn)
+        v.addLayout(top)
+
+        self.source = QLabel("")
+        self.source.setObjectName("source")
+        v.addWidget(self.source)
+
+        self.list = QListWidget()
+        self.list.setWordWrap(True)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.list.setFocusPolicy(Qt.NoFocus)
+        self.list.itemClicked.connect(self.line_clicked)
+        v.addWidget(self.list, 1)
+
+        play = QHBoxLayout()
+        self.play_btn = QPushButton("▶")
+        self.play_btn.setFixedWidth(46)
+        self.play_btn.clicked.connect(self.toggle_play)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.sliderPressed.connect(lambda: setattr(self, "dragging_slider", True))
+        self.slider.sliderReleased.connect(self._slider_released)
+        self.time_lbl = QLabel("0:00 / 0:00")
+        play.addWidget(self.play_btn)
+        play.addWidget(self.slider, 1)
+        play.addWidget(self.time_lbl)
+        self.play_row = QWidget()
+        self.play_row.setLayout(play)
+        play.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(self.play_row)
+
+        tools = QHBoxLayout()
+        self.roman_btn = QPushButton("Aa  English letters")
+        self.roman_btn.setCheckable(True)
+        self.roman_btn.setChecked(self.settings["roman"])
+        self.roman_btn.toggled.connect(self.set_roman)
+        earlier = QPushButton("◀ Earlier")
+        earlier.setToolTip("Lyrics show up too late? Move them earlier (Ctrl+Alt+[)")
+        earlier.clicked.connect(lambda: self.nudge(-OFFSET_STEP))
+        self.offset_lbl = QLabel("Timing 0.00s")
+        later = QPushButton("Later ▶")
+        later.setToolTip("Lyrics show up too early? Move them later (Ctrl+Alt+])")
+        later.clicked.connect(lambda: self.nudge(OFFSET_STEP))
+        self.search_btn = QPushButton("🔎  Wrong lyrics?")
+        self.search_btn.setToolTip("Search LRCLIB with your own spelling of the song")
+        self.search_btn.clicked.connect(self.manual_search)
+        self.whisper_btn = QPushButton("✍  Write from song")
+        self.whisper_btn.setToolTip("Let Whisper write the lyrics by listening to this file")
+        self.whisper_btn.clicked.connect(self.force_whisper)
+        self.edit_btn = QPushButton("📝  Edit")
+        self.edit_btn.setToolTip("Save the lyrics as a .lrc file next to the song and open it in Notepad.\n"
+                                 "HumAlong always uses that file first, so your fixes stick.")
+        self.edit_btn.clicked.connect(self.edit_lyrics)
+        for w in (self.roman_btn, earlier, self.offset_lbl, later):
+            tools.addWidget(w)
+        tools.addStretch(1)
+        for w in (self.search_btn, self.whisper_btn, self.edit_btn):
+            tools.addWidget(w)
+        v.addLayout(tools)
+
+        self.status = QLabel("")
+        self.status.setObjectName("status")
+        self.status.setWordWrap(True)
+        v.addWidget(self.status)
+        self.setCentralWidget(root)
+
+        for b in root.findChildren(QPushButton):
+            b.setFocusPolicy(Qt.NoFocus)               # so Space always means play/pause
+        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.toggle_play)
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self.pick_file)
+        self._update_buttons()
+
+    def _update_buttons(self):
+        file_mode = self.mode == "file"
+        self.play_row.setVisible(file_mode)
+        self.whisper_btn.setEnabled(file_mode and self.file_path is not None)
+        self.edit_btn.setEnabled(file_mode and self.file_path is not None)
+        self.search_btn.setEnabled(self.key is not None)
+
+    def set_status(self, text):
+        self.status.setText(text)
+
+    # ------------------------------------------------------------------ lyrics display
+    def show_message(self, text):
+        self.lines, self.times, self.roman, self.cur_index = [], [], None, -2
+        self.list.clear()
+        it = QListWidgetItem(text)
+        it.setTextAlignment(Qt.AlignCenter)
+        it.setForeground(QColor("#8a8aa0"))
+        self.list.addItem(it)
+        self.bar.set_lines("", text if len(text) < 60 else "♪", "")
+
+    def set_lyrics(self, lines, source, key, offset):
+        self.lines = lines
+        self.times = [l.t for l in lines]
+        self.roman = None
+        self.key = key
+        self.offset = float(offset or 0)
+        self._show_offset()
+        self.cur_index = -2
+        latin = is_latin_only(lines)
+        self.roman_btn.setEnabled(not latin)
+        self.roman_btn.setToolTip("These lyrics are already in English letters" if latin else "")
+        self.lyrics_source = f"Lyrics: {source}"
+        self.set_status(self.lyrics_source)
+        self._fill_list()
+        if self.roman_btn.isChecked() and not latin:
+            self._make_roman()
+        self._update_buttons()
+
+    def _texts(self):
+        if self.roman_btn.isChecked() and self.roman is not None:
+            return self.roman
+        return [l.text for l in self.lines]
+
+    def _fill_list(self):
+        self.list.clear()
+        font = self._font()
+        for t in self._texts():
+            it = QListWidgetItem(t or "♪")
+            it.setTextAlignment(Qt.AlignCenter)
+            it.setFont(font)
+            it.setForeground(QColor("#8d8da3"))
+            self.list.addItem(it)
+        self.cur_index = -2
+
+    def _font(self, current=False):
+        f = QFont(self.settings["font"], self.settings["lyrics_size"] + (4 if current else 0))
+        f.setBold(current)
+        return f
+
+    def set_font(self, family):
+        self.settings["font"] = family
+        self._save_settings()
+        self.bar.set_family(family)
+        self._restyle_list()
+
+    def set_size(self, step):
+        self.settings["lyrics_size"] = max(9, min(28, self.settings["lyrics_size"] + step))
+        self._save_settings()
+        self._restyle_list()
+
+    def _restyle_list(self):
+        if self.lines:
+            self._fill_list()          # tick() re-highlights the current line
+
+    def _make_roman(self):
+        req, key, texts = self.req, self.key, [l.text for l in self.lines]
+        self.set_status("Converting to English letters…")
+        self._bg(req, lambda: self.ui_event.emit(req, "roman", (key, romanize_lines(texts))))
+
+    def set_roman(self, on):
+        self.settings["roman"] = on
+        self._save_settings()
+        if not self.lines:
+            return
+        if on and self.roman is None and not is_latin_only(self.lines):
+            self._make_roman()
+        else:
+            self._fill_list()
+
+    def _render(self, i):
+        texts = self._texts()
+        if 0 <= self.cur_index < self.list.count():
+            old = self.list.item(self.cur_index)
+            old.setFont(self._font())
+            old.setForeground(QColor("#8d8da3"))
+        self.cur_index = i
+        if 0 <= i < self.list.count():
+            it = self.list.item(i)
+            f = self._font(current=True)
+            it.setFont(f)
+            it.setForeground(QColor("#ffd54a"))
+            self.list.scrollToItem(it, QAbstractItemView.PositionAtCenter)
+        elif self.list.count():
+            self.list.scrollToItem(self.list.item(0), QAbstractItemView.PositionAtTop)
+
+        def t(k):
+            return (texts[k] or "♪") if 0 <= k < len(texts) else ""
+        self.bar.set_lines(t(i - 1), t(i) if i >= 0 else "♪", t(i + 1))
+
+    # ------------------------------------------------------------------ the clock
+    def position(self):
+        if self.mode == "file":
+            return self.player.position() / 1000.0 if self.file_path else None
+        if self.np_playing:
+            return self.np_base_pos + (time.monotonic() - self.np_base_at)
+        return self.np_base_pos
+
+    def tick(self):
+        pos = self.position()
+        if pos is None:
+            return
+        if self.mode == "file":
+            if not self.dragging_slider:
+                self.slider.setValue(int(pos * 1000))
+            dur = self.player.duration() / 1000.0
+            self.time_lbl.setText(f"{_mmss(pos)} / {_mmss(dur)}")
+        if not self.lines:
+            return
+        i = index_at(self.times, pos - self.offset)
+        if i != self.cur_index:
+            self._render(i)
+
+    # ------------------------------------------------------------------ timing offset
+    def nudge(self, step):
+        if not self.lines:
+            return
+        self.offset = round(self.offset + step, 2)
+        self._show_offset()
+        self.cur_index = -2
+        if self.key:
+            cache_save(self.key, offset=self.offset)
+
+    def _show_offset(self):
+        self.offset_lbl.setText(f"Timing {self.offset:+.2f}s")
+
+    # ------------------------------------------------------------------ files
+    def pick_file(self):
+        exts = " ".join(f"*{e}" for e in sorted(AUDIO_EXTS))
+        start = str(Path.home() / "Music")
+        path, _ = QFileDialog.getOpenFileName(self, "Open a song", start, f"Songs ({exts});;All files (*)")
+        if path:
+            self.load_file(path)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            for u in e.mimeData().urls():
+                if Path(u.toLocalFile()).suffix.lower() in AUDIO_EXTS:
+                    e.acceptProposedAction()
+                    return
+
+    def dropEvent(self, e):
+        for u in e.mimeData().urls():
+            p = u.toLocalFile()
+            if Path(p).suffix.lower() in AUDIO_EXTS:
+                self.load_file(p)
+                return
+
+    def load_file(self, path, autoplay=True):
+        if self.mode == "follow":
+            self.file_path = None                      # so leaving follow mode doesn't reload the old file
+            self.follow_btn.setChecked(False)          # also calls set_follow(False)
+        self.req += 1
+        req = self.req
+        self.file_path = path
+        info = read_tags(path)
+        if not info["title"]:
+            info["title"] = Path(path).stem
+        info["key"] = song_key(info["title"], info["artist"])
+        self.file_info = info
+        self.key = info["key"]
+        name = f"{info['title']}" + (f"  —  {info['artist']}" if info["artist"] else "")
+        self.source.setText(f"📄  {name}")
+        self.setWindowTitle(f"HumAlong · {info['title']}")
+        self.show_message("Looking for lyrics…")
+        self.set_status("")
+        self.player.setSource(QUrl.fromLocalFile(path))
+        if autoplay:
+            self.player.play()
+        self._update_buttons()
+        self._bg(req, self._find, req, info, path, info["duration"])
+
+    def toggle_play(self):
+        if self.mode != "file" or not self.file_path:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def _update_play_button(self, state):
+        self.play_btn.setText("⏸" if state == QMediaPlayer.PlayingState else "▶")
+
+    def _slider_released(self):
+        self.dragging_slider = False
+        self.player.setPosition(self.slider.value())
+
+    def line_clicked(self, item):
+        row = self.list.row(item)
+        if self.mode == "file" and self.file_path and 0 <= row < len(self.lines):
+            self.player.setPosition(int(max(0.0, self.lines[row].t + self.offset) * 1000))
+
+    def force_whisper(self):
+        if not self.file_path:
+            return
+        self.req += 1
+        self.show_message("Getting Whisper ready…")
+        self._bg(self.req, self._find, self.req, self.file_info, self.file_path,
+                 self.file_info["duration"], True)
+
+    def edit_lyrics(self):
+        if not self.file_path or not self.lines:
+            QMessageBox.information(self, "HumAlong", "There are no lyrics to edit yet.")
+            return
+        lrc_path = Path(self.file_path).with_suffix(".lrc")
+        if not lrc_path.exists():
+            lrc_path.write_text(to_lrc(self.lines, self.file_info["title"], self.file_info["artist"]),
+                                encoding="utf-8")
+        try:
+            os.startfile(str(lrc_path))            # Notepad (or whatever opens .lrc)
+        except Exception:
+            pass
+        self.set_status(f"Editing {lrc_path.name}. Save it, then drop the song again to reload.")
+
+    # ------------------------------------------------------------------ follow Spotify / YouTube
+    def set_follow(self, on):
+        if on:
+            self.mode = "follow"
+            self.player.pause()
+            self.req += 1
+            self.track_key = None
+            self.key = None
+            self.source.setText("🎧  Waiting for Spotify or YouTube to play something…")
+            self.setWindowTitle("HumAlong · Following")
+            self.show_message("Play a song in Spotify or YouTube")
+            if self.np_thread is None:
+                from nowplaying import NowPlaying
+                self.np_thread = NowPlaying()
+                self.np_thread.update.connect(self.on_now_playing)
+                self.np_thread.failed.connect(self._follow_failed)
+                self.np_thread.start()
+        else:
+            self.mode = "file"
+            self.req += 1
+            self.source.setText("")
+            self.setWindowTitle("HumAlong")
+            if self.file_path:
+                self.load_file(self.file_path, autoplay=False)
+            else:
+                self.key = None
+                self.show_message("Drop a song here  ·  or press  🎧 Follow  for Spotify / YouTube")
+        self._update_buttons()
+
+    def _follow_failed(self, msg):
+        self.set_status(msg)
+        self.np_thread = None
+        self.follow_btn.setChecked(False)
+
+    def on_now_playing(self, d):
+        if self.mode != "follow":
+            return
+        if not d or not d.get("title"):
+            self.np_playing = False
+            return
+        key = (d["app"], d["title"], d["artist"])
+        if key != self.track_key:
+            self.track_key = key
+            self._new_stream_track(d)
+        # Keep our own smooth clock; only jump when Windows' position really disagrees (seek/pause)
+        reported = d["position"] + (time.monotonic() - d["at"])
+        if d["playing"] != self.np_playing or abs(self.position() - reported) > 0.6:
+            self.np_base_pos, self.np_base_at = reported, time.monotonic()
+        self.np_playing = d["playing"]
+
+    def _new_stream_track(self, d):
+        self.req += 1
+        req = self.req
+        spotify = d["app"] == "Spotify"
+        title, artist = clean_title(d["title"], d["artist"], split=not spotify)
+        info = {"title": title, "artist": artist, "album": d.get("album", ""),
+                "key": song_key(title, artist)}
+        self.key = info["key"]
+        self.source.setText(f"🎧  {d['app']}  ·  {title}" + (f"  —  {artist}" if artist else ""))
+        self.setWindowTitle(f"HumAlong · {title}")
+        self.show_message("Looking for lyrics…")
+        self.set_status("")
+        self.np_base_pos, self.np_base_at = d["position"], d["at"]
+        # A YouTube video's length includes intros, so only trust Spotify's duration for matching
+        self._bg(req, self._find, req, info, None, d.get("duration") if spotify else None)
+        self._update_buttons()
+
+    # ------------------------------------------------------------------ finding lyrics (worker thread)
+    def _bg(self, req, fn, *args):
+        def run():
+            try:
+                fn(*args)
+            except Exception as e:
+                self.ui_event.emit(req, "error", str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _find(self, req, info, path, duration, force_whisper=False, manual=None):
+        def emit(kind, payload):
+            self.ui_event.emit(req, kind, payload)
+
+        key = info["key"]
+        cached = cache_load(key) or {}
+        offset = float(cached.get("offset", 0) or 0)
+
+        def found(lines, source):
+            emit("lyrics", {"lines": lines, "source": source, "key": key, "offset": offset})
+
+        if not force_whisper and not manual:
+            if path:
+                side = sidecar_lrc(path)
+                lines = parse_lrc(side) if side else []
+                if lines:
+                    return found(lines, f"your file {Path(path).with_suffix('.lrc').name}")
+            if cached.get("lrc"):
+                lines = parse_lrc(cached["lrc"])
+                if lines:
+                    return found(lines, cached.get("source", "saved"))
+
+        if not force_whisper:
+            q_title, q_artist = manual or (info["title"], info["artist"])
+            emit("status", f"Searching LRCLIB for “{q_title}”…")
+            hit, net_error = None, None
+            try:
+                hit = search_lrclib(q_title, q_artist, info.get("album", ""), None if manual else duration)
+            except Exception as e:
+                net_error = e
+            if hit:
+                lines = parse_lrc(hit[0])
+                if lines:
+                    source = f"LRCLIB · {hit[1]}"
+                    cache_save(key, lrc=hit[0], source=source, title=info["title"], artist=info["artist"])
+                    return found(lines, source)
+            what = f"“{q_title}”" + (f" by {q_artist}" if q_artist else "")
+            reason = "Couldn't reach LRCLIB (offline?)." if net_error else f"No synced lyrics found for {what}."
+            if manual:
+                return emit("status", reason + " Try another spelling.")
+            if not path or not self.settings["auto_transcribe"]:
+                tip = " Press “✍ Write from song” to let Whisper write them." if path else \
+                      " Press “🔎 Wrong lyrics?” to search with another spelling."
+                return emit("nolyrics", reason + tip)
+            emit("status", reason + " Letting Whisper write them from the song…")
+
+        try:
+            import transcriber
+        except ImportError:
+            return emit("nolyrics", "Whisper isn't installed. Run setup.bat again.")
+        lines, lang = transcriber.transcribe(
+            path,
+            progress=lambda f: emit("status", f"Writing the lyrics from the song… {int(f * 100)}%"),
+            status=lambda s: emit("status", s),
+            cancelled=lambda: req != self.req)
+        if not lines:
+            return emit("nolyrics", "Whisper couldn't hear any singing in this file.")
+        source = f"written by Whisper from the song (language: {lang}) — may have mistakes"
+        cache_save(key, lrc=to_lrc(lines, info["title"], info["artist"]), source=source,
+                   title=info["title"], artist=info["artist"])
+        found(lines, source)
+
+    def manual_search(self):
+        if not self.key:
+            return
+        guess = ""
+        if self.mode == "file" and self.file_info:
+            guess = " - ".join(x for x in (self.file_info["artist"], self.file_info["title"]) if x)
+        elif self.track_key:
+            t, a = clean_title(self.track_key[1], self.track_key[2])
+            guess = " - ".join(x for x in (a, t) if x)
+        text, ok = QInputDialog.getText(self, "Search lyrics",
+                                        "Artist - Song   (or just the song name)", text=guess)
+        if not ok or not text.strip():
+            return
+        if " - " in text:
+            artist, title = (x.strip() for x in text.split(" - ", 1))
+        else:
+            artist, title = "", text.strip()
+        info = {"title": title, "artist": artist, "key": self.key}
+        self.req += 1
+        path = self.file_path if self.mode == "file" else None
+        self._bg(self.req, self._find, self.req, info, path, None, False, (title, artist))
+
+    # ------------------------------------------------------------------ worker results
+    def on_event(self, req, kind, payload):
+        if req != self.req:
+            return                                    # an older song's result: ignore
+        if kind == "status":
+            self.set_status(payload)
+        elif kind == "error":
+            if payload != "cancelled":
+                self.set_status(f"Something went wrong: {payload}")
+        elif kind == "lyrics":
+            self.set_lyrics(**payload)
+        elif kind == "nolyrics":
+            self.show_message("No lyrics for this one")
+            self.set_status(payload)
+        elif kind == "roman":
+            key, lines = payload
+            if key == self.key:
+                self.roman = lines
+                self.set_status(getattr(self, "lyrics_source", ""))
+                if self.roman_btn.isChecked():
+                    self._fill_list()
+
+    # ------------------------------------------------------------------ floating bar, hotkeys, settings
+    def _set_bar(self, on):
+        on = bool(on)
+        self.bar.setVisible(on)
+        if self.bar_btn.isChecked() != on:
+            self.bar_btn.setChecked(on)
+        self.settings["bar_visible"] = on
+        self._save_settings()
+        if on:
+            self.cur_index = -2                       # repaint the bar on the next tick
+
+    def _bar_moved(self, p):
+        self.settings["bar_x"], self.settings["bar_y"] = p.x(), p.y()
+        self._save_settings()
+
+    def _bar_style(self, font, width):
+        self.settings["bar_font"], self.settings["bar_width"] = font, width
+        self._save_settings()
+
+    def _bar_look(self, colour, backdrop):
+        self.settings["bar_colour"], self.settings["bar_backdrop"] = colour, backdrop
+        self._save_settings()
+
+    def _start_hotkeys(self):
+        try:
+            from win_hotkeys import HotkeyThread
+        except Exception:
+            return
+        self._hotkeys = HotkeyThread({"Ctrl+Alt+L": self.hk_bar.emit,
+                                      "Ctrl+Alt+[": self.hk_earlier.emit,
+                                      "Ctrl+Alt+]": self.hk_later.emit})
+        self._hotkeys.start()
+        self._hotkeys.ready.wait(2)
+        if self._hotkeys.failed and sys.platform == "win32":
+            self.set_status("These hotkeys are taken by another app: " + ", ".join(self._hotkeys.failed))
+
+    def _save_settings(self):
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(self.settings, indent=1), encoding="utf-8")
+        except Exception:
+            pass
+
+    def closeEvent(self, e):
+        self.settings["geometry"] = bytes(self.saveGeometry()).hex()
+        self.settings["volume"] = int(round(self.audio.volume() * 100))
+        self._save_settings()
+        self.req += 1                                  # tells a running Whisper job to stop
+        self.player.stop()
+        self.bar.close()
+        if self.np_thread:
+            self.np_thread.stop()
+        if getattr(self, "_hotkeys", None):
+            self._hotkeys.stop()
+        super().closeEvent(e)
+
+
+def _mmss(s):
+    s = max(0, int(s or 0))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def main():
+    if sys.platform == "win32":
+        try:   # own taskbar icon instead of Python's
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Azri.HumAlong")
+        except Exception:
+            pass
+    app = QApplication(sys.argv)
+    app.setApplicationName("HumAlong")
+    app.setStyleSheet(STYLE)
+    app.setQuitOnLastWindowClosed(True)
+    w = HumAlong()
+    w.show()
+    if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
+        w.load_file(sys.argv[1])               # "Open with HumAlong" / drag onto the shortcut
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
