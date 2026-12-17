@@ -67,7 +67,8 @@ def download(info, progress=lambda done, total: None):
 
 
 def run_installer(path):
-    """Start the installer silently; the caller quits HumAlong right after."""
+    """Start the installer invisibly (no wizard, no progress window); the caller quits HumAlong
+    right after, and the installer reopens it when it's done."""
     flags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0   # DETACHED | NEW_GROUP
-    subprocess.Popen([str(path), "/SILENT", "/SP-", "/SUPPRESSMSGBOXES", "/NORESTART",
+    subprocess.Popen([str(path), "/VERYSILENT", "/SP-", "/SUPPRESSMSGBOXES", "/NORESTART",
                       "/CLOSEAPPLICATIONS"], creationflags=flags, close_fds=True)

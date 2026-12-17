@@ -1048,7 +1048,7 @@ class HumAlong(LiveModes, QMainWindow):
             self.set_status(f"Downloading HumAlong {self.update_info['version']}… "
                             f"{done * 100 // total}%  ({done // 1_000_000} of {total // 1_000_000} MB)")
         elif kind == "downloaded":
-            self.set_status("Installing the update… HumAlong will reopen by itself.")
+            self.set_status("Installing the update… HumAlong closes and reopens by itself in a few seconds.")
             try:
                 updater.run_installer(payload)
             except Exception as e:
