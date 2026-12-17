@@ -27,13 +27,14 @@ from lookup import (AUDIO_EXTS, cache_load, cache_save, clean_title, read_tags, 
                     sidecar_lrc, song_key)
 from lrc import index_at, is_latin_only, parse_lrc, to_lrc
 from romanize import romanize_lines
+from live_modes import LiveModes, PasteDialog
 
 from paths import APP_DIR, DATA, FROZEN, SETTINGS_FILE, VERSION
 DEFAULTS = {"bar_visible": True, "bar_x": None, "bar_y": None, "bar_font": 16, "bar_width": 620,
             "roman": False, "volume": 80, "auto_transcribe": True, "geometry": None,
             "font": "Segoe UI", "lyrics_size": 12, "bar_colour": "auto", "bar_backdrop": False,
             "gpu_offer": "ask", "last_update_check": 0, "skip_version": "",
-            "listen_source": "mic", "audd_key": "", "settings_version": 2}
+            "listen_source": "mic", "audd_key": "", "auto_sync": True, "settings_version": 2}
 # Fonts that come with Windows. Tamil/Hindi letters fall back to Nirmala UI automatically.
 FONTS = ["Segoe UI", "Bahnschrift", "Calibri", "Georgia", "Verdana", "Trebuchet MS",
          "Nirmala UI", "Comic Sans MS", "Cascadia Code"]
@@ -73,12 +74,13 @@ def load_settings():
     return s
 
 
-class HumAlong(QMainWindow):
+class HumAlong(LiveModes, QMainWindow):
     ui_event = Signal(int, str, object)       # (request id, kind, payload) from worker threads
     hk_bar = Signal()
     hk_earlier = Signal()
     hk_later = Signal()
     upd_event = Signal(str, object)           # update checker results (kind, payload)
+    live_event = Signal(int, str, object)     # live listening (request id, kind, payload)
 
     def __init__(self):
         super().__init__()
@@ -101,6 +103,8 @@ class HumAlong(QMainWindow):
         self.np_thread = None
         self.dragging_slider = False
 
+        self._live_init()
+        self.cur_info = None
         self._build_ui()
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -125,6 +129,7 @@ class HumAlong(QMainWindow):
 
         self.ui_event.connect(self.on_event)
         self.upd_event.connect(self.on_update_event)
+        self.live_event.connect(self.on_live_event)
         self.update_info = None
         if FROZEN and time.time() - float(self.settings.get("last_update_check") or 0) > 20 * 3600:
             QTimer.singleShot(5000, lambda: self.check_updates(quiet=True))
@@ -263,20 +268,27 @@ class HumAlong(QMainWindow):
         later = QPushButton("Later ▶")
         later.setToolTip("Lyrics show up too early? Move them later (Ctrl+Alt+])")
         later.clicked.connect(lambda: self.nudge(OFFSET_STEP))
-        self.search_btn = QPushButton("🔎  Wrong lyrics?")
-        self.search_btn.setToolTip("Search LRCLIB with your own spelling of the song")
+        self.sync_btn = QPushButton("🎯  Sync")
+        self.sync_btn.setToolTip("Listen to the song for a moment and line the lyrics up with it\n"
+                                 "(for Spotify / YouTube / 🎤 Listen)")
+        self.sync_btn.clicked.connect(lambda: self.start_sync(manual=True))
+        self.paste_btn = QPushButton("📋  Paste")
+        self.paste_btn.setToolTip("Paste this song's lyrics (new or AI-made songs) and HumAlong times them")
+        self.paste_btn.clicked.connect(self.paste_lyrics)
+        self.search_btn = QPushButton("🔎  Search")
+        self.search_btn.setToolTip("Wrong lyrics? Search LRCLIB with your own spelling of the song")
         self.search_btn.clicked.connect(self.manual_search)
-        self.whisper_btn = QPushButton("✍  Write from song")
+        self.whisper_btn = QPushButton("✍  Whisper")
         self.whisper_btn.setToolTip("Let Whisper write the lyrics by listening to this file")
         self.whisper_btn.clicked.connect(self.force_whisper)
         self.edit_btn = QPushButton("📝  Edit")
         self.edit_btn.setToolTip("Save the lyrics as a .lrc file next to the song and open it in Notepad.\n"
                                  "HumAlong always uses that file first, so your fixes stick.")
         self.edit_btn.clicked.connect(self.edit_lyrics)
-        for w in (self.roman_btn, earlier, self.offset_lbl, later):
+        for w in (self.roman_btn, earlier, self.offset_lbl, later, self.sync_btn):
             tools.addWidget(w)
         tools.addStretch(1)
-        for w in (self.search_btn, self.whisper_btn, self.edit_btn):
+        for w in (self.paste_btn, self.search_btn, self.whisper_btn, self.edit_btn):
             tools.addWidget(w)
         v.addLayout(tools)
 
@@ -298,6 +310,12 @@ class HumAlong(QMainWindow):
         self.whisper_btn.setEnabled(file_mode and self.file_path is not None)
         self.edit_btn.setEnabled(file_mode and self.file_path is not None)
         self.search_btn.setEnabled(self.key is not None)
+        live_kind = getattr(self, "live_kind", None)
+        self.sync_btn.setEnabled(self.mode in ("follow", "listen") and bool(self.lines)
+                                 and live_kind not in ("captions", "paste"))
+        self.paste_btn.setEnabled((self.mode == "file" and self.file_path is not None)
+                                  or (self.mode in ("follow", "listen") and (self.key is not None
+                                                                              or live_kind in ("captions", "paste"))))
 
     def set_status(self, text):
         self.status.setText(text)
@@ -431,8 +449,7 @@ class HumAlong(QMainWindow):
         self.offset = round(self.offset + step, 2)
         self._show_offset()
         self.cur_index = -2
-        if self.key:
-            cache_save(self.key, offset=self.offset)
+        self.save_offset()
 
     def _show_offset(self):
         self.offset_lbl.setText(f"Timing {self.offset:+.2f}s")
@@ -460,6 +477,7 @@ class HumAlong(QMainWindow):
                 return
 
     def load_file(self, path, autoplay=True):
+        self.stop_live()
         self.mode = "file" if self.mode == "listen" else self.mode
         if self.mode == "follow":
             self.file_path = None                      # so leaving follow mode doesn't reload the old file
@@ -471,7 +489,10 @@ class HumAlong(QMainWindow):
         if not info["title"]:
             info["title"] = Path(path).stem
         info["key"] = song_key(info["title"], info["artist"])
+        info["ctx"] = "file"
+        self.context = "file"
         self.file_info = info
+        self.cur_info = info
         self.key = info["key"]
         name = f"{info['title']}" + (f"  —  {info['artist']}" if info["artist"] else "")
         self.source.setText(f"📄  {name}")
@@ -507,6 +528,7 @@ class HumAlong(QMainWindow):
     def force_whisper(self):
         if not self.file_path:
             return
+        self.stop_live()
         self.req += 1
         self.show_message("Getting Whisper ready…")
         self._bg(self.req, self._find, self.req, self.file_info, self.file_path,
@@ -547,22 +569,32 @@ class HumAlong(QMainWindow):
         return False
 
     def start_listen(self):
-        if not self.settings.get("audd_key"):
-            QDesktopServices.openUrl(QUrl("https://dashboard.audd.io/"))
-            if not self.ask_audd_key():
-                return
+        self.stop_live()
         if self.follow_btn.isChecked():
             self.follow_btn.blockSignals(True)
             self.follow_btn.setChecked(False)
             self.follow_btn.blockSignals(False)
         self.player.pause()
         self.mode = "listen"
+        self.context = "listen"
         self.req += 1
         req = self.req
         self.key = None
+        self.cur_info = None
+        self.offset = 0.0
+        self._show_offset()
         self.np_playing = False
         source = self.settings["listen_source"]
         where = "the microphone" if source == "mic" else "this PC's sound"
+        if not self.settings.get("audd_key"):
+            # No key: we can't name the song, but we can show the words as they're sung
+            self.source.setText(f"🎤  Live captions from {where}")
+            self.setWindowTitle("HumAlong · Live captions")
+            self._start_clock_now()
+            self.start_captions("Showing the words a moment after they're sung. To name songs and sing "
+                                "ahead, add a free AudD key: 🎤 ▾ → AudD key…")
+            self._update_buttons()
+            return
         self.source.setText(f"🎤  Listening to {where}…")
         self.setWindowTitle("HumAlong · Listening")
         self.show_message("Listening… keep the music playing")
@@ -589,13 +621,17 @@ class HumAlong(QMainWindow):
                 emit("listen_failed", f"Listening failed: {e}")
         threading.Thread(target=run, daemon=True).start()
 
+    def _start_clock_now(self):
+        self.np_base_pos, self.np_base_at, self.np_playing = 0.0, time.monotonic(), True
+
     def _on_heard(self, req, found, t0):
         self.listen_btn.setEnabled(True)
         if not found:
-            self.show_message("Couldn't recognise this song")
-            self.set_status("AudD didn't know this one. Try again closer to the music, "
-                            "or during the chorus.")
-            self.source.setText("🎤  Not recognised")
+            # Probably new, unreleased or AI-made: show live captions instead
+            self.source.setText("🎤  Not recognised · live captions")
+            self._start_clock_now()
+            self.start_captions("AudD didn't know this song (new or AI-made?). Showing the words as "
+                                "they're sung. 📋 Paste lyrics to sing ahead.")
             return
         title, artist = found["title"], found["artist"]
         # Where the song is now = where the clip started in the song + time since the clip started
@@ -603,8 +639,9 @@ class HumAlong(QMainWindow):
         self.np_base_at = time.monotonic()
         self.np_playing = True
         info = {"title": title, "artist": artist, "album": found["album"],
-                "key": song_key(title, artist)}
+                "key": song_key(title, artist), "ctx": "listen"}
         self.key = info["key"]
+        self.cur_info = info
         self.source.setText(f"🎤  Heard: {title}" + (f"  —  {artist}" if artist else "")
                             + "   (press 🎤 Listen again to re-sync)")
         self.setWindowTitle(f"HumAlong · {title}")
@@ -613,6 +650,7 @@ class HumAlong(QMainWindow):
         self._bg(req, self._find, req, info, None, None)
 
     def set_follow(self, on):
+        self.stop_live()
         if on:
             self.mode = "follow"
             self.player.pause()
@@ -657,25 +695,32 @@ class HumAlong(QMainWindow):
             self._new_stream_track(d)
         # Keep our own smooth clock; only jump when Windows' position really disagrees (seek/pause)
         reported = d["position"] + (time.monotonic() - d["at"])
+        if d.get("duration"):
+            self.np_duration = d["duration"]
+        self.note_stream_position(reported)
         if d["playing"] != self.np_playing or abs(self.position() - reported) > 0.6:
             self.np_base_pos, self.np_base_at = reported, time.monotonic()
         self.np_playing = d["playing"]
 
     def _new_stream_track(self, d):
+        self.stop_live()                         # remembers the previous song if it was heard fully
         self.req += 1
         req = self.req
         spotify = d["app"] == "Spotify"
+        self.context = "spotify" if spotify else "browser"
+        self.np_duration = d.get("duration")
         title, artist = clean_title(d["title"], d["artist"], split=not spotify)
+        # Spotify's length is exact; a YouTube video's includes intros, so it only helps rank results
         info = {"title": title, "artist": artist, "album": d.get("album", ""),
-                "key": song_key(title, artist)}
+                "key": song_key(title, artist), "ctx": self.context, "strict": spotify}
         self.key = info["key"]
+        self.cur_info = info
         self.source.setText(f"🎧  {d['app']}  ·  {title}" + (f"  —  {artist}" if artist else ""))
         self.setWindowTitle(f"HumAlong · {title}")
         self.show_message("Looking for lyrics…")
         self.set_status("")
         self.np_base_pos, self.np_base_at = d["position"], d["at"]
-        # A YouTube video's length includes intros, so only trust Spotify's duration for matching
-        self._bg(req, self._find, req, info, None, d.get("duration") if spotify else None)
+        self._bg(req, self._find, req, info, None, d.get("duration"))
         self._update_buttons()
 
     # ------------------------------------------------------------------ finding lyrics (worker thread)
@@ -693,7 +738,7 @@ class HumAlong(QMainWindow):
 
         key = info["key"]
         cached = cache_load(key) or {}
-        offset = float(cached.get("offset", 0) or 0)
+        offset = self.offset_for(cached, info.get("ctx", "file"))
 
         def found(lines, source):
             emit("lyrics", {"lines": lines, "source": source, "key": key, "offset": offset})
@@ -708,13 +753,19 @@ class HumAlong(QMainWindow):
                 lines = parse_lrc(cached["lrc"])
                 if lines:
                     return found(lines, cached.get("source", "saved"))
+            if cached.get("plain"):                       # lyrics pasted earlier, not timed yet
+                texts = cached["plain"].splitlines()
+                if path:
+                    return self._align_file(req, info, path, texts, emit)
+                return emit("plain", texts)
 
         if not force_whisper:
             q_title, q_artist = manual or (info["title"], info["artist"])
             emit("status", f"Searching LRCLIB for “{q_title}”…")
             hit, net_error = None, None
             try:
-                hit = search_lrclib(q_title, q_artist, info.get("album", ""), None if manual else duration)
+                hit = search_lrclib(q_title, q_artist, info.get("album", ""), None if manual else duration,
+                                    strict_duration=info.get("strict", True))
             except Exception as e:
                 net_error = e
             if hit:
@@ -727,10 +778,10 @@ class HumAlong(QMainWindow):
             reason = "Couldn't reach LRCLIB (offline?)." if net_error else f"No synced lyrics found for {what}."
             if manual:
                 return emit("status", reason + " Try another spelling.")
-            if not path or not self.settings["auto_transcribe"]:
-                tip = " Press “✍ Write from song” to let Whisper write them." if path else \
-                      " Press “🔎 Wrong lyrics?” to search with another spelling."
-                return emit("nolyrics", reason + tip)
+            if not path:
+                return emit("nolyrics", reason)
+            if not self.settings["auto_transcribe"]:
+                return emit("nolyrics", reason + " Press “✍ Whisper” to let Whisper write them.")
             emit("status", reason + " Letting Whisper write them from the song…")
 
         self._maybe_get_gpu_pack(req, emit)
@@ -749,6 +800,48 @@ class HumAlong(QMainWindow):
         cache_save(key, lrc=to_lrc(lines, info["title"], info["artist"]), source=source,
                    title=info["title"], artist=info["artist"])
         found(lines, source)
+
+    def _align_file(self, req, info, path, texts, emit):
+        """Pasted lyrics + a song file: Whisper listens to the file, each line gets its time."""
+        from align import SequentialAligner
+        self._maybe_get_gpu_pack(req, emit)
+        import transcriber
+        heard, _lang = transcriber.transcribe(
+            path, progress=lambda f: emit("status", f"Timing your lyrics against the song… {int(f * 100)}%"),
+            status=lambda s: emit("status", s), cancelled=lambda: req != self.req)
+        aligner = SequentialAligner(texts)
+        for h in heard:
+            if h.text:
+                aligner.feed(h.text, h.t)
+        lines = aligner.lines(final=True)
+        pct = int(aligner.matched() * 100)
+        source = f"your pasted lyrics, timed by Whisper ({pct}% of lines matched)"
+        cache_save(info["key"], lrc=to_lrc(lines, info["title"], info["artist"]), source=source,
+                   title=info["title"], artist=info["artist"], plain=None)
+        emit("lyrics", {"lines": lines, "source": source, "key": info["key"],
+                        "offset": self.offset_for(cache_load(info["key"]), info.get("ctx", "file"))})
+
+    def paste_lyrics(self):
+        if self.mode == "file" and self.file_path:
+            where = "Whisper will listen to the song file and time every line (takes a little while)."
+        else:
+            where = "Play the song: each line gets its time as it's sung, and HumAlong remembers it."
+        dlg = PasteDialog(self, where)
+        if not dlg.exec():
+            return
+        texts = dlg.lines()
+        if not texts:
+            return
+        self.stop_live(save=False)
+        if self.key:
+            cache_save(self.key, plain="\n".join(texts))
+        if self.mode == "file" and self.file_path:
+            self.req += 1
+            self.show_message("Timing your lyrics…")
+            self._bg(self.req, self._align_file, self.req, self.file_info, self.file_path, texts,
+                     lambda kind, payload, r=self.req: self.ui_event.emit(r, kind, payload))
+        else:
+            self.start_paste_live(texts)
 
     def _maybe_get_gpu_pack(self, req, emit):
         """Installed app on a PC with an NVIDIA card: offer the GPU pack once, before Whisper's
@@ -778,6 +871,7 @@ class HumAlong(QMainWindow):
     def manual_search(self):
         if not self.key:
             return
+        self.stop_live()
         guess = ""
         if self.mode == "file" and self.file_info:
             guess = " - ".join(x for x in (self.file_info["artist"], self.file_info["title"]) if x)
@@ -792,7 +886,7 @@ class HumAlong(QMainWindow):
             artist, title = (x.strip() for x in text.split(" - ", 1))
         else:
             artist, title = "", text.strip()
-        info = {"title": title, "artist": artist, "key": self.key}
+        info = {"title": title, "artist": artist, "key": self.key, "ctx": self.context}
         self.req += 1
         path = self.file_path if self.mode == "file" else None
         self._bg(self.req, self._find, self.req, info, path, None, False, (title, artist))
@@ -814,9 +908,20 @@ class HumAlong(QMainWindow):
                 self.set_status(f"Something went wrong: {payload}")
         elif kind == "lyrics":
             self.set_lyrics(**payload)
+            if (self.mode == "follow" and self.context == "browser" and self.settings.get("auto_sync")
+                    and not (cache_load(self.key) or {}).get("offsets", {}).get("browser")):
+                # YouTube videos often have intros: check the timing against what's playing
+                QTimer.singleShot(1500, lambda r=req: r == self.req and self.mode == "follow"
+                                  and self.live is None and self.start_sync())
+        elif kind == "plain":
+            self.start_paste_live(payload)
         elif kind == "nolyrics":
-            self.show_message("No lyrics for this one")
-            self.set_status(payload)
+            if self.mode in ("follow", "listen"):
+                self.start_captions(payload + " Showing the words as they're sung instead. "
+                                    "📋 Paste the lyrics to sing ahead.")
+            else:
+                self.show_message("No lyrics for this one")
+                self.set_status(payload)
         elif kind == "heard":
             self._on_heard(req, *payload)
         elif kind == "listen_failed":
@@ -1012,6 +1117,7 @@ class HumAlong(QMainWindow):
         self.settings["geometry"] = bytes(self.saveGeometry()).hex()
         self.settings["volume"] = int(round(self.audio.volume() * 100))
         self._save_settings()
+        self.stop_live()                               # also remembers a fully heard song
         self.req += 1                                  # tells a running Whisper job to stop
         self.player.stop()
         self.bar.close()
@@ -1065,6 +1171,7 @@ def selftest():
         "winrt.windows.media.control", fromlist=["x"]).GlobalSystemMediaTransportControlsSessionManager.__name__)
     check("gpu pack module", lambda: __import__("gpu_pack").has_nvidia_driver())
     check("updater", lambda: __import__("updater").newer_than_current("999.0.0"))
+    check("live + align", lambda: (__import__("live").SR, __import__("align").norm("Hello, World!")))
     check("listen (soundcard)", lambda: (__import__("soundcard").__name__, __import__("listen").CLIP_SECONDS))
     out = Path(tempfile.gettempdir()) / "humalong-selftest.txt"
     out.write_text("\n".join(report) + "\n", encoding="utf-8")

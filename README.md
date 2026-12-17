@@ -32,12 +32,15 @@ HumAlong from the Desktop or Start menu. `run-debug.bat` starts it with a consol
 |---|---|
 | Sing along to a file | Drop it on the window (or **📂 Open song**, Ctrl+O). Space = play/pause |
 | Sing along to Spotify or YouTube | Press **🎧 Follow**, then play the song as usual |
-| Sing along to a song playing around you (radio, TV, party) or in any app | Press **🎤 Listen**. The arrow next to it picks the microphone or the PC's own sound. Needs a free [AudD](https://dashboard.audd.io/) key (300 songs free) |
+| Sing along to a song playing around you (radio, TV, party) or in any app | Press **🎤 Listen**. The arrow next to it picks the microphone or the PC's own sound. With a free [AudD](https://dashboard.audd.io/) key it names the song and you can sing ahead; without one it shows live captions |
 | See Tamil, Hindi, Japanese, Korean… in English letters | **Aa English letters** |
 | Lyrics too late / too early | **◀ Earlier** / **Later ▶**, or Ctrl+Alt+[ and Ctrl+Alt+] from any app. Saved per song |
 | Show / hide the floating bar | **🪟 Bar**, or Ctrl+Alt+L. Drag it anywhere; scroll on it to resize text; right-click for more |
-| Wrong song's lyrics | **🔎 Wrong lyrics?** and type `Artist - Song` |
-| No lyrics found for a file | HumAlong lets Whisper write them automatically. **✍ Write from song** forces it |
+| Wrong song's lyrics | **🔎 Search** and type `Artist - Song` |
+| No lyrics found for a file | HumAlong lets Whisper write them automatically. **✍ Whisper** forces it |
+| No lyrics anywhere (new, unreleased or AI-made songs) in 🎧 Follow or 🎤 Listen | HumAlong shows the words a moment after they're sung (live captions, on your PC). In 🎧 Follow, a song heard from start to end is remembered, so next time its lyrics are there ahead of time |
+| You have the lyrics but no timing (e.g. from an AI song's page) | **📋 Paste**. With a file, Whisper times every line right away; with Spotify / YouTube / 🎤 Listen, lines get their times as they're sung and are remembered |
+| YouTube lyrics early or late | Automatic: HumAlong listens for a few seconds and lines them up (video intros). **🎯 Sync** does it on demand |
 | Fix lyrics by hand | **📝 Edit** saves a `.lrc` next to the song and opens it. That file always wins |
 | Jump to a line | Click it (files only) |
 
@@ -53,6 +56,7 @@ HumAlong from the Desktop or Start menu. `run-debug.bat` starts it with a consol
 - Whisper can mishear words, especially in fast or heavily mixed songs. Fix them with **📝 Edit**.
 - YouTube videos often have intros, so the timing can be off. Use **Earlier / Later** once and it's remembered.
 - English letters for Tamil use casual Tanglish spelling (kaadhal, nenjam). Japanese kanji can occasionally be read wrong.
+- Live captions, 🎯 Sync and auto-sync listen to the sound locally with Whisper; nothing is uploaded.
 - 🎤 Listen only records when you press it. The 10-second clip goes to AudD to be recognised and is not kept.
 - Lyrics are for your own use. Don't share or publish them.
 
@@ -69,6 +73,9 @@ HumAlong from the Desktop or Start menu. `run-debug.bat` starts it with a consol
 | `floating_bar.py` | The always-on-top three-line bar |
 | `win_hotkeys.py` | Global hotkeys |
 | `paths.py` | Where settings and lyrics are stored, version number |
+| `live.py` | Live listening with Whisper (captions, timing pasted lyrics, auto-sync) |
+| `align.py` | Matches what was heard to lyric lines |
+| `live_modes.py` | Captions / paste / sync in the main window |
 | `listen.py` | 🎤 Listen: records a short clip and asks AudD which song and where in it |
 | `updater.py` | Checks GitHub for a newer release and installs it |
 | `gpu_pack.py` | Optional NVIDIA GPU pack download for the installed app |

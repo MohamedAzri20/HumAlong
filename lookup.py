@@ -103,44 +103,78 @@ def _norm(s):
     return re.sub(r"[^\w]+", "", (s or "").lower())
 
 
-def _pick(results, title, artist, duration):
+def _title_ok(a, b):
+    """Same song name? Allows extra bits like "(Remastered)" on either side."""
+    from difflib import SequenceMatcher
+    a, b = _norm(a), _norm(b)
+    if not a or not b:
+        return False
+    return a == b or a in b or b in a or SequenceMatcher(None, a, b).ratio() >= 0.82
+
+
+def _pick(results, title, artist, duration, strict_duration=True):
+    """Best result with synced lyrics, or None. A result must have the right song name and
+    either the right artist or (when we know it) almost exactly the right length, because a
+    wrong song's lyrics are worse than none."""
     best, best_score = None, None
     for r in results or []:
-        if not r.get("syncedLyrics"):
+        if not r.get("syncedLyrics") or not _title_ok(r.get("trackName"), title):
             continue
-        score = 0.0
+        diff = None
         if duration and r.get("duration"):
             diff = abs(float(r["duration"]) - duration)
-            if diff > 20:          # different version / edit of the song
+            if strict_duration and diff > 20:      # different version / edit of the song
                 continue
-            score += diff
-        if _norm(r.get("trackName")) != _norm(title):
-            score += 8
-        if artist and _norm(artist) not in _norm(r.get("artistName")):
-            score += 5
+        artist_ok = not artist or _norm(artist) in _norm(r.get("artistName")) \
+            or _norm(r.get("artistName")) in _norm(artist)
+        if not artist_ok and not (diff is not None and diff <= 6):
+            continue
+        score = (diff if diff is not None else 10) + (0 if _norm(r.get("trackName")) == _norm(title) else 4) \
+            + (0 if artist_ok else 6)
         if best_score is None or score < best_score:
             best, best_score = r, score
     return best
 
 
-def search_lrclib(title, artist="", album="", duration=None):
-    """Return (lrc_text, description) or None."""
+def _title_variants(title):
+    """'Awakened (Solo Leveling) (feat. X)' -> ['Awakened (Solo Leveling)', 'Awakened']"""
+    out = []
+    for t in (title,
+              re.sub(r"\s*[\(\[][^\)\]]*(?:feat|ft\.|prod|with )[^\)\]]*[\)\]]", "", title, flags=re.I),
+              re.sub(r"\s*[\(\[].*?[\)\]]", "", title),
+              title.split(" - ")[0]):
+        t = re.sub(r"\s{2,}", " ", t).strip(" -")
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def search_lrclib(title, artist="", album="", duration=None, strict_duration=True):
+    """Return (lrc_text, description) or None.
+    strict_duration=False (YouTube): the video can be longer than the song (intros), so the
+    length only helps rank results instead of ruling them out."""
     if not title:
         return None
-    if artist and duration:
+    if artist and duration and strict_duration:
         r = _get("get", {"track_name": title, "artist_name": artist, "album_name": album,
                          "duration": int(round(duration))})
         if r and r.get("syncedLyrics"):
             return r["syncedLyrics"], f"{r.get('artistName')} – {r.get('trackName')}"
-    tries = []
-    if artist:
-        tries.append({"track_name": title, "artist_name": artist})
-        tries.append({"q": f"{artist} {title}"})
-    tries.append({"q": title})
-    for params in tries:
-        hit = _pick(_get("search", params), title, artist, duration)
-        if hit:
-            return hit["syncedLyrics"], f"{hit.get('artistName')} – {hit.get('trackName')}"
+    seen = set()
+    for t in _title_variants(title):
+        tries = []
+        if artist:
+            tries.append({"track_name": t, "artist_name": artist})
+            tries.append({"q": f"{artist} {t}"})
+        tries.append({"q": t})
+        for params in tries:
+            key = tuple(sorted(params.items()))
+            if key in seen:
+                continue
+            seen.add(key)
+            hit = _pick(_get("search", params), t, artist, duration, strict_duration)
+            if hit:
+                return hit["syncedLyrics"], f"{hit.get('artistName')} – {hit.get('trackName')}"
     return None
 
 

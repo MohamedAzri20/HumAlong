@@ -16,7 +16,7 @@ binaries = collect_dynamic_libs("ctranslate2")
 hiddenimports = (collect_submodules("winrt.windows.media.control")
                  + collect_submodules("winrt.windows.foundation")
                  + ["winrt.windows.foundation.collections", "winrt.windows.storage.streams",
-                    "transcriber", "nowplaying", "gpu_pack", "updater", "listen", "_cffi_backend"])
+                    "transcriber", "nowplaying", "gpu_pack", "updater", "listen", "live", "align", "live_modes", "_cffi_backend"])
 
 a = Analysis(
     [ROOT + "/app.py"],

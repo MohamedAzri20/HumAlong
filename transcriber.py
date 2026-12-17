@@ -90,11 +90,36 @@ def get_model(status=lambda s: None):
             _models["gpu"] = m
             return m, "GPU"
         except Exception:
+            _gpu_failed[0] = True
             status(f"No usable GPU, loading Whisper {CPU_MODEL} on the CPU…")
             m = WhisperModel(CPU_MODEL, device="cpu", compute_type="int8",
                              cpu_threads=max(2, (os.cpu_count() or 4) // 2))
             _models["cpu"] = m
             return m, "CPU"
+
+
+LIVE_CPU_MODEL = "base"    # live listening has to keep up with the song on a CPU
+_gpu_failed = [False]
+
+
+def get_live_model(status=lambda s: None):
+    """Model for live listening: the GPU model if the GPU works, else a small fast CPU model."""
+    from faster_whisper import WhisperModel
+    with _lock:
+        if "gpu" in _models:
+            return _models["gpu"], "GPU"
+        if not _gpu_failed[0]:
+            try:
+                status(f"Loading Whisper {GPU_MODEL} on the GPU…")
+                _models["gpu"] = WhisperModel(GPU_MODEL, device="cuda", compute_type="int8_float16")
+                return _models["gpu"], "GPU"
+            except Exception:
+                _gpu_failed[0] = True
+        if "live" not in _models:
+            status(f"Loading Whisper {LIVE_CPU_MODEL} on the CPU…")
+            _models["live"] = WhisperModel(LIVE_CPU_MODEL, device="cpu", compute_type="int8",
+                                           cpu_threads=max(2, (os.cpu_count() or 4) // 2))
+        return _models["live"], "CPU"
 
 
 def _split(words, max_words=9, gap=0.7):
