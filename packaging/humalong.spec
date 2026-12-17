@@ -7,7 +7,8 @@ ROOT = SPECPATH + "/.."
 datas = [(ROOT + "/icon.ico", ".")]
 for pkg in ("faster_whisper",          # Silero VAD model
             "pykakasi", "pypinyin", "anyascii", "indic_transliteration", "korean_romanizer",
-            "imageio_ffmpeg"):         # ffmpeg.exe for decoding songs
+            "imageio_ffmpeg",          # ffmpeg.exe for decoding songs
+            "soundcard"):              # its Windows audio API headers (read at import)
     datas += collect_data_files(pkg)
 
 binaries = collect_dynamic_libs("ctranslate2")
@@ -15,7 +16,7 @@ binaries = collect_dynamic_libs("ctranslate2")
 hiddenimports = (collect_submodules("winrt.windows.media.control")
                  + collect_submodules("winrt.windows.foundation")
                  + ["winrt.windows.foundation.collections", "winrt.windows.storage.streams",
-                    "transcriber", "nowplaying", "gpu_pack", "updater"])
+                    "transcriber", "nowplaying", "gpu_pack", "updater", "listen", "_cffi_backend"])
 
 a = Analysis(
     [ROOT + "/app.py"],

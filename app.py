@@ -18,8 +18,9 @@ from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon,
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                               QMenu, QPushButton, QSlider, QVBoxLayout, QWidget,
+                               QMenu, QPushButton, QSlider, QToolButton, QVBoxLayout, QWidget,
                                QAbstractItemView)
+from PySide6.QtGui import QActionGroup
 
 from floating_bar import FloatingBar
 from lookup import (AUDIO_EXTS, cache_load, cache_save, clean_title, read_tags, search_lrclib,
@@ -31,7 +32,8 @@ from paths import APP_DIR, DATA, FROZEN, SETTINGS_FILE, VERSION
 DEFAULTS = {"bar_visible": True, "bar_x": None, "bar_y": None, "bar_font": 16, "bar_width": 620,
             "roman": False, "volume": 80, "auto_transcribe": True, "geometry": None,
             "font": "Segoe UI", "lyrics_size": 12, "bar_colour": "auto", "bar_backdrop": False,
-            "gpu_offer": "ask", "last_update_check": 0, "skip_version": "", "settings_version": 2}
+            "gpu_offer": "ask", "last_update_check": 0, "skip_version": "",
+            "listen_source": "mic", "audd_key": "", "settings_version": 2}
 # Fonts that come with Windows. Tamil/Hindi letters fall back to Nirmala UI automatically.
 FONTS = ["Segoe UI", "Bahnschrift", "Calibri", "Georgia", "Verdana", "Trebuchet MS",
          "Nirmala UI", "Comic Sans MS", "Cascadia Code"]
@@ -152,10 +154,33 @@ class HumAlong(QMainWindow):
         top = QHBoxLayout()
         self.open_btn = QPushButton("📂  Open song")
         self.open_btn.clicked.connect(self.pick_file)
-        self.follow_btn = QPushButton("🎧  Follow Spotify / YouTube")
+        self.follow_btn = QPushButton("🎧  Follow")
+        self.follow_btn.setToolTip("Sing along with whatever Spotify or YouTube is playing")
         self.follow_btn.setCheckable(True)
         self.follow_btn.toggled.connect(self.set_follow)
-        self.bar_btn = QPushButton("🪟  Floating bar")
+        self.listen_btn = QToolButton()
+        self.listen_btn.setText("🎤  Listen")
+        self.listen_btn.setToolTip("Record 10 seconds, find the song and show its lyrics in time.\n"
+                                   "Use the arrow to choose the microphone or the PC's own sound.")
+        self.listen_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        self.listen_btn.clicked.connect(self.start_listen)
+        lmenu = QMenu(self)
+        group = QActionGroup(lmenu)
+        for key, label in (("mic", "From the microphone (music around you)"),
+                           ("pc", "From this PC's sound")):
+            act = lmenu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(self.settings["listen_source"] == key)
+            act.triggered.connect(lambda _=False, k=key: self._set_listen_source(k))
+            group.addAction(act)
+        lmenu.addSeparator()
+        lmenu.addAction("AudD key…", self.ask_audd_key)
+        self.listen_btn.setMenu(lmenu)
+        self.listen_btn.setStyleSheet(
+            "QToolButton { background: #23232e; border: 1px solid #33333f; border-radius: 8px;"
+            " padding: 5px 18px 5px 10px; } QToolButton:hover { background: #2d2d3a; }")
+        self.bar_btn = QPushButton("🪟  Bar")
+        self.bar_btn.setToolTip("Show or hide the floating lyrics bar (Ctrl+Alt+L)")
         self.bar_btn.setCheckable(True)
         self.bar_btn.toggled.connect(self._set_bar)
         self.font_box = QComboBox()
@@ -176,6 +201,7 @@ class HumAlong(QMainWindow):
         bigger.clicked.connect(lambda: self.set_size(1))
         top.addWidget(self.open_btn)
         top.addWidget(self.follow_btn)
+        top.addWidget(self.listen_btn)
         top.addStretch(1)
         top.addWidget(self.font_box)
         top.addWidget(smaller)
@@ -434,6 +460,7 @@ class HumAlong(QMainWindow):
                 return
 
     def load_file(self, path, autoplay=True):
+        self.mode = "file" if self.mode == "listen" else self.mode
         if self.mode == "follow":
             self.file_path = None                      # so leaving follow mode doesn't reload the old file
             self.follow_btn.setChecked(False)          # also calls set_follow(False)
@@ -500,6 +527,91 @@ class HumAlong(QMainWindow):
         self.set_status(f"Editing {lrc_path.name}. Save it, then drop the song again to reload.")
 
     # ------------------------------------------------------------------ follow Spotify / YouTube
+    # ------------------------------------------------------------------ 🎤 listen and identify
+    def _set_listen_source(self, key):
+        self.settings["listen_source"] = key
+        self._save_settings()
+
+    def ask_audd_key(self):
+        box = QInputDialog(self)
+        box.setWindowTitle("AudD key")
+        box.setLabelText("🎤 Listen uses AudD to recognise songs (like Shazam).\n"
+                         "Get a free key at dashboard.audd.io (300 free songs, no card),\n"
+                         "then paste it here. It stays on this PC only.")
+        box.setTextValue(self.settings.get("audd_key", ""))
+        box.resize(460, 160)
+        if box.exec():
+            self.settings["audd_key"] = box.textValue().strip()
+            self._save_settings()
+            return bool(self.settings["audd_key"])
+        return False
+
+    def start_listen(self):
+        if not self.settings.get("audd_key"):
+            QDesktopServices.openUrl(QUrl("https://dashboard.audd.io/"))
+            if not self.ask_audd_key():
+                return
+        if self.follow_btn.isChecked():
+            self.follow_btn.blockSignals(True)
+            self.follow_btn.setChecked(False)
+            self.follow_btn.blockSignals(False)
+        self.player.pause()
+        self.mode = "listen"
+        self.req += 1
+        req = self.req
+        self.key = None
+        self.np_playing = False
+        source = self.settings["listen_source"]
+        where = "the microphone" if source == "mic" else "this PC's sound"
+        self.source.setText(f"🎤  Listening to {where}…")
+        self.setWindowTitle("HumAlong · Listening")
+        self.show_message("Listening… keep the music playing")
+        self.set_status("")
+        self.listen_btn.setEnabled(False)
+        self._update_buttons()
+        token = self.settings["audd_key"]
+
+        def run():
+            emit = lambda kind, payload: self.ui_event.emit(req, kind, payload)
+            try:
+                import listen
+                pcm, t0, _peak = listen.record(
+                    source, progress=lambda left: emit("status", f"Listening… {left}s"),
+                    cancelled=lambda: req != self.req)
+                emit("status", "Finding the song…")
+                found = listen.identify(listen.to_wav(pcm), token)
+                emit("heard", (found, t0))
+            except listen.ListenError as e:
+                emit("listen_failed", str(e))
+            except ImportError as e:
+                emit("listen_failed", f"🎤 Listen needs an extra package: {e.name}. Run setup.bat again.")
+            except Exception as e:
+                emit("listen_failed", f"Listening failed: {e}")
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_heard(self, req, found, t0):
+        self.listen_btn.setEnabled(True)
+        if not found:
+            self.show_message("Couldn't recognise this song")
+            self.set_status("AudD didn't know this one. Try again closer to the music, "
+                            "or during the chorus.")
+            self.source.setText("🎤  Not recognised")
+            return
+        title, artist = found["title"], found["artist"]
+        # Where the song is now = where the clip started in the song + time since the clip started
+        self.np_base_pos = found["position"] + (time.monotonic() - t0)
+        self.np_base_at = time.monotonic()
+        self.np_playing = True
+        info = {"title": title, "artist": artist, "album": found["album"],
+                "key": song_key(title, artist)}
+        self.key = info["key"]
+        self.source.setText(f"🎤  Heard: {title}" + (f"  —  {artist}" if artist else "")
+                            + "   (press 🎤 Listen again to re-sync)")
+        self.setWindowTitle(f"HumAlong · {title}")
+        self.show_message("Found it, getting the lyrics…")
+        self._update_buttons()
+        self._bg(req, self._find, req, info, None, None)
+
     def set_follow(self, on):
         if on:
             self.mode = "follow"
@@ -690,6 +802,9 @@ class HumAlong(QMainWindow):
         if kind == "gpu_offer":
             self._ask_gpu(payload, stale=req != self.req)
             return
+        if kind in ("heard", "listen_failed") and req != self.req:
+            self.listen_btn.setEnabled(True)          # a listen that was interrupted
+            return
         if req != self.req:
             return                                    # an older song's result: ignore
         if kind == "status":
@@ -702,6 +817,14 @@ class HumAlong(QMainWindow):
         elif kind == "nolyrics":
             self.show_message("No lyrics for this one")
             self.set_status(payload)
+        elif kind == "heard":
+            self._on_heard(req, *payload)
+        elif kind == "listen_failed":
+            self.listen_btn.setEnabled(True)
+            if payload != "cancelled":
+                self.show_message("Couldn't listen")
+                self.set_status(payload)
+                self.source.setText("🎤  Listen")
         elif kind == "roman":
             key, lines = payload
             if key == self.key:
@@ -942,6 +1065,7 @@ def selftest():
         "winrt.windows.media.control", fromlist=["x"]).GlobalSystemMediaTransportControlsSessionManager.__name__)
     check("gpu pack module", lambda: __import__("gpu_pack").has_nvidia_driver())
     check("updater", lambda: __import__("updater").newer_than_current("999.0.0"))
+    check("listen (soundcard)", lambda: (__import__("soundcard").__name__, __import__("listen").CLIP_SECONDS))
     out = Path(tempfile.gettempdir()) / "humalong-selftest.txt"
     out.write_text("\n".join(report) + "\n", encoding="utf-8")
     return 0 if ok else 1

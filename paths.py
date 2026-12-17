@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 FROZEN = getattr(sys, "frozen", False)
 
 # Read-only files shipped with the app (icon)
