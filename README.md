@@ -5,12 +5,23 @@ A Windows desktop app for singing along.
 Drop a song, or play one in Spotify / YouTube, and sing along. The lyrics scroll with the
 music, and a floating bar shows the previous, current and next line on top of every window.
 
-## Setup (once)
+## Install
 
-1. Double-click **setup.bat**. Answer **y** when it asks about the NVIDIA GPU.
-2. Open **HumAlong** from the Desktop or Start menu.
+1. Download **HumAlong-Setup-x.y.z.exe** from the [Releases page](https://github.com/MohamedAzri20/HumAlong/releases/latest).
+2. Run it. Windows may say *"Windows protected your PC"* because the installer isn't code-signed
+   (certificates cost money every year). Click **More info → Run anyway**.
+3. Open **HumAlong** from the Start menu.
 
-The first time Whisper has to write lyrics for a song, it downloads its model (about 1.6 GB, once).
+No admin rights are needed. Settings and saved lyrics are kept in `%APPDATA%\HumAlong`.
+
+**NVIDIA graphics card?** The first time Whisper has to write lyrics, HumAlong offers a free
+GPU pack (about 1.3 GB, once). Whisper is many times faster with it. Without it, everything
+still works on the CPU, just slower. Whisper's own model (about 1.6 GB) also downloads on first use.
+
+### Run from source instead
+
+Needs Python 3.13. Double-click **setup.bat** (answer **y** for the NVIDIA GPU), then open
+HumAlong from the Desktop or Start menu. `run-debug.bat` starts it with a console window.
 
 ## Using it
 
@@ -39,7 +50,6 @@ The first time Whisper has to write lyrics for a song, it downloads its model (a
 - YouTube videos often have intros, so the timing can be off. Use **Earlier / Later** once and it's remembered.
 - English letters for Tamil use casual Tanglish spelling (kaadhal, nenjam). Japanese kanji can occasionally be read wrong.
 - Lyrics are for your own use. Don't share or publish them.
-- `run-debug.bat` starts it with a console window if something goes wrong.
 
 ## Files
 
@@ -53,6 +63,9 @@ The first time Whisper has to write lyrics for a song, it downloads its model (a
 | `nowplaying.py` | Reads what Spotify / YouTube is playing from Windows |
 | `floating_bar.py` | The always-on-top three-line bar |
 | `win_hotkeys.py` | Global hotkeys |
+| `paths.py` | Where settings and lyrics are stored, version number |
+| `gpu_pack.py` | Optional NVIDIA GPU pack download for the installed app |
+| `packaging/` | PyInstaller and Inno Setup scripts; GitHub builds the installer on every `v*` tag |
 
 ## Licence
 

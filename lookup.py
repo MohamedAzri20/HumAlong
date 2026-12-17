@@ -10,10 +10,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from paths import CACHE, VERSION
+
 API = "https://lrclib.net/api"
-UA = "HumAlong/1.0 (personal sing-along desktop app)"
-DATA = Path(__file__).resolve().parent / "data"
-CACHE = DATA / "cache"
+UA = f"HumAlong/{VERSION} (https://github.com/MohamedAzri20/HumAlong)"
 
 AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".webm",
               ".mp4", ".mkv", ".mov", ".avi"}

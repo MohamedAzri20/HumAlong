@@ -26,13 +26,11 @@ from lookup import (AUDIO_EXTS, cache_load, cache_save, clean_title, read_tags, 
 from lrc import index_at, is_latin_only, parse_lrc, to_lrc
 from romanize import romanize_lines
 
-ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
-SETTINGS_FILE = DATA / "settings.json"
+from paths import APP_DIR, DATA, FROZEN, SETTINGS_FILE, VERSION
 DEFAULTS = {"bar_visible": True, "bar_x": None, "bar_y": None, "bar_font": 16, "bar_width": 620,
             "roman": False, "volume": 80, "auto_transcribe": True, "geometry": None,
             "font": "Segoe UI", "lyrics_size": 12, "bar_colour": "auto", "bar_backdrop": False,
-            "settings_version": 2}
+            "gpu_offer": "ask", "settings_version": 2}
 # Fonts that come with Windows. Tamil/Hindi letters fall back to Nirmala UI automatically.
 FONTS = ["Segoe UI", "Bahnschrift", "Calibri", "Georgia", "Verdana", "Trebuchet MS",
          "Nirmala UI", "Comic Sans MS", "Cascadia Code"]
@@ -67,6 +65,8 @@ def load_settings():
         s.update(saved)
     except Exception:
         pass
+    if s.get("gpu_offer") == "later":                     # "Not now" only lasts one session
+        s["gpu_offer"] = "ask"
     return s
 
 
@@ -79,8 +79,8 @@ class HumAlong(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = load_settings()
-        self.setWindowTitle("HumAlong")
-        icon = ROOT / "icon.ico"
+        self.setWindowTitle(f"HumAlong {VERSION}")
+        icon = APP_DIR / "icon.ico"
         if icon.exists():
             self.setWindowIcon(QIcon(str(icon)))
         self.setAcceptDrops(True)
@@ -600,6 +600,7 @@ class HumAlong(QMainWindow):
                 return emit("nolyrics", reason + tip)
             emit("status", reason + " Letting Whisper write them from the song…")
 
+        self._maybe_get_gpu_pack(req, emit)
         try:
             import transcriber
         except ImportError:
@@ -615,6 +616,31 @@ class HumAlong(QMainWindow):
         cache_save(key, lrc=to_lrc(lines, info["title"], info["artist"]), source=source,
                    title=info["title"], artist=info["artist"])
         found(lines, source)
+
+    def _maybe_get_gpu_pack(self, req, emit):
+        """Installed app on a PC with an NVIDIA card: offer the GPU pack once, before Whisper's
+        first run. Runs on the worker thread and waits for the user's answer."""
+        if not FROZEN or self.settings.get("gpu_offer") != "ask":
+            return
+        import gpu_pack
+        if gpu_pack.installed() or not gpu_pack.has_nvidia_driver():
+            return
+        answer = {"choice": "later", "done": threading.Event()}
+        emit("gpu_offer", answer)
+        answer["done"].wait()
+        if answer["choice"] != "download":
+            return
+        emit("status", "Downloading the GPU pack…")
+        try:
+            gpu_pack.download(
+                progress=lambda d, t: emit("status", f"Downloading the GPU pack… {d * 100 // t}%  "
+                                                     f"({d // 1_000_000} of {t // 1_000_000} MB)"),
+                cancelled=lambda: req != self.req)
+            emit("status", "GPU pack ready. Starting Whisper on the GPU…")
+        except Exception as e:
+            if str(e) == "cancelled":
+                raise
+            emit("status", f"GPU pack download failed ({e}). Using the CPU this time.")
 
     def manual_search(self):
         if not self.key:
@@ -640,6 +666,9 @@ class HumAlong(QMainWindow):
 
     # ------------------------------------------------------------------ worker results
     def on_event(self, req, kind, payload):
+        if kind == "gpu_offer":
+            self._ask_gpu(payload, stale=req != self.req)
+            return
         if req != self.req:
             return                                    # an older song's result: ignore
         if kind == "status":
@@ -659,6 +688,33 @@ class HumAlong(QMainWindow):
                 self.set_status(getattr(self, "lyrics_source", ""))
                 if self.roman_btn.isChecked():
                     self._fill_list()
+
+    def _ask_gpu(self, answer, stale):
+        choice = "later"
+        if not stale:
+            box = QMessageBox(self)
+            box.setWindowTitle("HumAlong")
+            box.setIcon(QMessageBox.Question)
+            box.setText("Use your NVIDIA graphics card to write lyrics?")
+            box.setInformativeText(
+                "Whisper is about to write this song's lyrics. On your NVIDIA card it's many times "
+                "faster than on the CPU, but it needs NVIDIA's free GPU pack (about 1.3 GB, "
+                "downloaded once).\n\nYou can keep using the CPU, it's just slower.")
+            dl = box.addButton("Download GPU pack", QMessageBox.AcceptRole)
+            later = box.addButton("Not now", QMessageBox.RejectRole)
+            never = box.addButton("Don't ask again", QMessageBox.DestructiveRole)
+            box.setDefaultButton(dl)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is dl:
+                choice = "download"
+            elif clicked is never:
+                self.settings["gpu_offer"] = "never"
+                self._save_settings()
+            else:
+                self.settings["gpu_offer"] = "later"        # don't ask again this session
+        answer["choice"] = choice
+        answer["done"].set()
 
     # ------------------------------------------------------------------ floating bar, hotkeys, settings
     def _set_bar(self, on):
@@ -722,7 +778,56 @@ def _mmss(s):
     return f"{s // 60}:{s % 60:02d}"
 
 
+def selftest():
+    """Used by the build: check that every bundled piece loads inside the .exe."""
+    import tempfile
+    import traceback
+    report, ok = [], True
+
+    def check(name, fn):
+        nonlocal ok
+        try:
+            report.append(f"OK    {name}: {fn()}")
+        except Exception:
+            ok = False
+            report.append(f"FAIL  {name}:\n{traceback.format_exc()}")
+
+    check("version", lambda: VERSION)
+    check("Qt multimedia", lambda: __import__("PySide6.QtMultimedia", fromlist=["x"]).__name__)
+    check("romanize", lambda: romanize_lines(["காதல்", "प्यार", "夢を見ていた", "사랑", "我爱你", "Привет"]))
+    check("lrc", lambda: len(parse_lrc("[00:01.00]a\n[00:02.00]b")))
+
+    def whisper():
+        import ctranslate2
+        import faster_whisper
+        from pathlib import Path as P
+        vad = list((P(faster_whisper.__file__).parent / "assets").glob("*.onnx"))
+        assert vad, "Silero VAD model missing"
+        return f"ctranslate2 {ctranslate2.__version__}, VAD {vad[0].name}"
+    check("whisper", whisper)
+
+    def ffmpeg():
+        import transcriber
+        exe = transcriber.find_ffmpeg()
+        assert exe and Path(exe).exists(), "ffmpeg missing"
+        return Path(exe).name
+    check("ffmpeg", ffmpeg)
+    check("now playing (winrt)", lambda: __import__(
+        "winrt.windows.media.control", fromlist=["x"]).GlobalSystemMediaTransportControlsSessionManager.__name__)
+    check("gpu pack module", lambda: __import__("gpu_pack").has_nvidia_driver())
+    out = Path(tempfile.gettempdir()) / "humalong-selftest.txt"
+    out.write_text("\n".join(report) + "\n", encoding="utf-8")
+    return 0 if ok else 1
+
+
 def main():
+    # A windowed .exe has no console: give libraries that print progress somewhere to write
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     if sys.platform == "win32":
         try:   # own taskbar icon instead of Python's
             import ctypes

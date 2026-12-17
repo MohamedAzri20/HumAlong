@@ -8,3 +8,7 @@ data/
 
 # Lyrics files are copyrighted, never upload them
 *.lrc
+
+# Build output
+build/
+dist/

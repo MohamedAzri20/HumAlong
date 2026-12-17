@@ -43,6 +43,11 @@ def _add_cuda_dlls():
 
 
 _add_cuda_dlls()
+try:                                   # installed app: GPU pack downloaded from inside HumAlong
+    import gpu_pack
+    gpu_pack.add_to_path()
+except Exception:
+    pass
 
 
 def find_ffmpeg():
