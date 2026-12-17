@@ -44,6 +44,8 @@ Name: "{autodesktop}\HumAlong"; Filename: "{app}\HumAlong.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\HumAlong.exe"; Description: "Start HumAlong now"; Flags: nowait postinstall skipifsilent
+; Updates from inside HumAlong run silently: reopen the app afterwards
+Filename: "{app}\HumAlong.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [Code]
 // Settings, saved lyrics and the GPU pack live in %APPDATA%\HumAlong: removed only if the user says yes

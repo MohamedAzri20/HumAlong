@@ -14,6 +14,9 @@ music, and a floating bar shows the previous, current and next line on top of ev
 
 No admin rights are needed. Settings and saved lyrics are kept in `%APPDATA%\HumAlong`.
 
+**Updates:** HumAlong checks for a new version once a day and shows **⬆ Update** when one is out.
+One click downloads it, installs it and reopens the app. You can also use **ⓘ → Check for updates**.
+
 **NVIDIA graphics card?** The first time Whisper has to write lyrics, HumAlong offers a free
 GPU pack (about 1.3 GB, once). Whisper is many times faster with it. Without it, everything
 still works on the CPU, just slower. Whisper's own model (about 1.6 GB) also downloads on first use.
@@ -64,6 +67,7 @@ HumAlong from the Desktop or Start menu. `run-debug.bat` starts it with a consol
 | `floating_bar.py` | The always-on-top three-line bar |
 | `win_hotkeys.py` | Global hotkeys |
 | `paths.py` | Where settings and lyrics are stored, version number |
+| `updater.py` | Checks GitHub for a newer release and installs it |
 | `gpu_pack.py` | Optional NVIDIA GPU pack download for the installed app |
 | `packaging/` | PyInstaller and Inno Setup scripts; GitHub builds the installer on every `v*` tag |
 

@@ -14,11 +14,12 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                               QPushButton, QSlider, QVBoxLayout, QWidget, QAbstractItemView)
+                               QMenu, QPushButton, QSlider, QVBoxLayout, QWidget,
+                               QAbstractItemView)
 
 from floating_bar import FloatingBar
 from lookup import (AUDIO_EXTS, cache_load, cache_save, clean_title, read_tags, search_lrclib,
@@ -30,7 +31,7 @@ from paths import APP_DIR, DATA, FROZEN, SETTINGS_FILE, VERSION
 DEFAULTS = {"bar_visible": True, "bar_x": None, "bar_y": None, "bar_font": 16, "bar_width": 620,
             "roman": False, "volume": 80, "auto_transcribe": True, "geometry": None,
             "font": "Segoe UI", "lyrics_size": 12, "bar_colour": "auto", "bar_backdrop": False,
-            "gpu_offer": "ask", "settings_version": 2}
+            "gpu_offer": "ask", "last_update_check": 0, "skip_version": "", "settings_version": 2}
 # Fonts that come with Windows. Tamil/Hindi letters fall back to Nirmala UI automatically.
 FONTS = ["Segoe UI", "Bahnschrift", "Calibri", "Georgia", "Verdana", "Trebuchet MS",
          "Nirmala UI", "Comic Sans MS", "Cascadia Code"]
@@ -75,6 +76,7 @@ class HumAlong(QMainWindow):
     hk_bar = Signal()
     hk_earlier = Signal()
     hk_later = Signal()
+    upd_event = Signal(str, object)           # update checker results (kind, payload)
 
     def __init__(self):
         super().__init__()
@@ -120,6 +122,10 @@ class HumAlong(QMainWindow):
         self._set_bar(self.settings["bar_visible"])
 
         self.ui_event.connect(self.on_event)
+        self.upd_event.connect(self.on_update_event)
+        self.update_info = None
+        if FROZEN and time.time() - float(self.settings.get("last_update_check") or 0) > 20 * 3600:
+            QTimer.singleShot(5000, lambda: self.check_updates(quiet=True))
         self.hk_bar.connect(lambda: self._set_bar(not self.bar.isVisible()))
         self.hk_earlier.connect(lambda: self.nudge(-OFFSET_STEP))
         self.hk_later.connect(lambda: self.nudge(OFFSET_STEP))
@@ -175,6 +181,21 @@ class HumAlong(QMainWindow):
         top.addWidget(smaller)
         top.addWidget(bigger)
         top.addWidget(self.bar_btn)
+        self.update_btn = QPushButton("⬆  Update")
+        self.update_btn.setStyleSheet("background: #4b3fb0; border-color: #6a5cf0;")
+        self.update_btn.clicked.connect(self.start_update)
+        self.update_btn.hide()
+        top.addWidget(self.update_btn)
+        self.info_btn = QPushButton("ⓘ")
+        self.info_btn.setToolTip("Updates and about")
+        info_menu = QMenu(self)
+        info_menu.addAction("Check for updates", lambda: self.check_updates(quiet=False))
+        info_menu.addAction("What's new on GitHub",
+                            lambda: QDesktopServices.openUrl(QUrl("https://github.com/MohamedAzri20/HumAlong/releases")))
+        info_menu.addSeparator()
+        info_menu.addAction(f"About HumAlong {VERSION}", self.show_about)
+        self.info_btn.setMenu(info_menu)
+        top.addWidget(self.info_btn)
         v.addLayout(top)
 
         self.source = QLabel("")
@@ -752,6 +773,111 @@ class HumAlong(QMainWindow):
         if self._hotkeys.failed and sys.platform == "win32":
             self.set_status("These hotkeys are taken by another app: " + ", ".join(self._hotkeys.failed))
 
+    # ------------------------------------------------------------------ updates
+    def check_updates(self, quiet):
+        if not FROZEN:
+            if not quiet:
+                QMessageBox.information(self, "HumAlong",
+                                        "You're running HumAlong from its source folder, so updates come "
+                                        "from the code itself, not from installers.")
+            return
+        if not quiet:
+            self.set_status("Checking for updates…")
+
+        def run():
+            try:
+                import updater
+                self.upd_event.emit("checked", (updater.latest(), quiet))
+            except Exception as e:
+                self.upd_event.emit("check_failed", (str(e), quiet))
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_update_event(self, kind, payload):
+        import updater
+        if kind == "checked":
+            info, quiet = payload
+            self.settings["last_update_check"] = time.time()
+            self._save_settings()
+            skipped = quiet and self.settings.get("skip_version") == info["version"]
+            if info["url"] and updater.newer_than_current(info["version"]) and not skipped:
+                self.update_info = info
+                self.update_btn.setText(f"⬆  Update to {info['version']}")
+                self.update_btn.show()
+                if quiet:
+                    self.set_status(f"HumAlong {info['version']} is available. Press “⬆ Update” to install it.")
+                elif not quiet:
+                    self.start_update()
+            elif not quiet:
+                self.set_status("")
+                QMessageBox.information(self, "HumAlong", f"You have the newest version ({VERSION}).")
+        elif kind == "check_failed":
+            err, quiet = payload
+            if not quiet:
+                self.set_status("")
+                QMessageBox.warning(self, "HumAlong", f"Couldn't check for updates:\n{err}")
+        elif kind == "progress":
+            done, total = payload
+            self.set_status(f"Downloading HumAlong {self.update_info['version']}… "
+                            f"{done * 100 // total}%  ({done // 1_000_000} of {total // 1_000_000} MB)")
+        elif kind == "downloaded":
+            self.set_status("Installing the update… HumAlong will reopen by itself.")
+            try:
+                updater.run_installer(payload)
+            except Exception as e:
+                self.update_btn.setEnabled(True)
+                QMessageBox.warning(self, "HumAlong", f"Couldn't start the installer:\n{e}")
+                return
+            QTimer.singleShot(300, self.close)
+        elif kind == "download_failed":
+            self.update_btn.setEnabled(True)
+            self.set_status("")
+            QMessageBox.warning(self, "HumAlong", f"The update download failed:\n{payload}")
+
+    def start_update(self):
+        info = self.update_info
+        if not info:
+            return
+        notes = info["notes"]
+        if len(notes) > 700:
+            notes = notes[:700].rsplit("\n", 1)[0] + "\n…"
+        box = QMessageBox(self)
+        box.setWindowTitle("HumAlong update")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"HumAlong {info['version']} is available (you have {VERSION}).")
+        box.setInformativeText(f"Download about {max(1, info['size'] // 1_000_000)} MB and install it now? "
+                               "HumAlong closes for a moment and reopens. Your settings and lyrics are kept.")
+        if notes:
+            box.setDetailedText(notes)
+        yes = box.addButton("Update now", QMessageBox.AcceptRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        skip = box.addButton("Skip this version", QMessageBox.DestructiveRole)
+        box.exec()
+        if box.clickedButton() is skip:
+            self.settings["skip_version"] = info["version"]
+            self._save_settings()
+            self.update_btn.hide()
+            return
+        if box.clickedButton() is not yes:
+            return
+        self.update_btn.setEnabled(False)
+
+        def run():
+            import updater
+            try:
+                path = updater.download(info, progress=lambda d, t: self.upd_event.emit("progress", (d, t)))
+                self.upd_event.emit("downloaded", path)
+            except Exception as e:
+                self.upd_event.emit("download_failed", str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def show_about(self):
+        where = "installed app" if FROZEN else "running from source"
+        QMessageBox.about(self, "About HumAlong",
+                          f"<b>HumAlong {VERSION}</b> ({where})<br>Sing along to any song.<br><br>"
+                          "Lyrics: LRCLIB and Whisper<br>"
+                          "<a href='https://github.com/MohamedAzri20/HumAlong'>github.com/MohamedAzri20/HumAlong</a>"
+                          "<br>MIT licence · © 2026 Mohamed Azri")
+
     def _save_settings(self):
         try:
             DATA.mkdir(parents=True, exist_ok=True)
@@ -815,6 +941,7 @@ def selftest():
     check("now playing (winrt)", lambda: __import__(
         "winrt.windows.media.control", fromlist=["x"]).GlobalSystemMediaTransportControlsSessionManager.__name__)
     check("gpu pack module", lambda: __import__("gpu_pack").has_nvidia_driver())
+    check("updater", lambda: __import__("updater").newer_than_current("999.0.0"))
     out = Path(tempfile.gettempdir()) / "humalong-selftest.txt"
     out.write_text("\n".join(report) + "\n", encoding="utf-8")
     return 0 if ok else 1
