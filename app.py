@@ -34,7 +34,8 @@ DEFAULTS = {"bar_visible": True, "bar_x": None, "bar_y": None, "bar_font": 16, "
             "roman": False, "volume": 80, "auto_transcribe": True, "geometry": None,
             "font": "Segoe UI", "lyrics_size": 12, "bar_colour": "auto", "bar_backdrop": False,
             "gpu_offer": "ask", "last_update_check": 0, "skip_version": "",
-            "listen_source": "mic", "audd_key": "", "auto_sync": True, "settings_version": 2}
+            "listen_source": "mic", "audd_key": "", "auto_sync": True,
+            "visualizer": False, "bar_visualizer": True, "settings_version": 2}
 # Fonts that come with Windows. Tamil/Hindi letters fall back to Nirmala UI automatically.
 FONTS = ["Segoe UI", "Bahnschrift", "Calibri", "Georgia", "Verdana", "Trebuchet MS",
          "Nirmala UI", "Comic Sans MS", "Cascadia Code"]
@@ -120,6 +121,13 @@ class HumAlong(LiveModes, QMainWindow):
         self.bar.hidden_by_user.connect(lambda: self._set_bar(False))
         self.bar.style_changed.connect(self._bar_style)
         self.bar.look_changed.connect(self._bar_look)
+        self.bar.viz_wanted = self.settings["bar_visualizer"]
+        self.bar.viz_toggled.connect(self._bar_viz)
+        self.analyzer = None
+        self.viz_timer = QTimer(self)
+        self.viz_timer.timeout.connect(self._viz_tick)
+        if self.settings["visualizer"]:
+            self.viz_btn.setChecked(True)               # starts it
         if self.settings["bar_x"] is not None:
             self.bar.move(QPoint(self.settings["bar_x"], self.settings["bar_y"]))
         else:
@@ -212,6 +220,12 @@ class HumAlong(LiveModes, QMainWindow):
         top.addWidget(smaller)
         top.addWidget(bigger)
         top.addWidget(self.bar_btn)
+        self.viz_btn = QPushButton("〰")
+        self.viz_btn.setCheckable(True)
+        self.viz_btn.setToolTip("Music visualizer: bars that move with the music\n"
+                                "(also under the words in the floating bar; right-click the bar to change)")
+        self.viz_btn.toggled.connect(self.set_visualizer)
+        top.addWidget(self.viz_btn)
         self.update_btn = QPushButton("⬆  Update")
         self.update_btn.setStyleSheet("background: #4b3fb0; border-color: #6a5cf0;")
         self.update_btn.clicked.connect(self.start_update)
@@ -232,6 +246,10 @@ class HumAlong(LiveModes, QMainWindow):
         self.source = QLabel("")
         self.source.setObjectName("source")
         v.addWidget(self.source)
+        from visualizer import VisualizerWidget
+        self.viz = VisualizerWidget()
+        self.viz.hide()
+        v.addWidget(self.viz)
 
         self.list = QListWidget()
         self.list.setWordWrap(True)
@@ -984,6 +1002,55 @@ class HumAlong(LiveModes, QMainWindow):
         self.settings["bar_font"], self.settings["bar_width"] = font, width
         self._save_settings()
 
+    # ------------------------------------------------------------------ visualizer
+    def _viz_source(self):
+        return "mic" if self.mode == "listen" and self.settings["listen_source"] == "mic" else "pc"
+
+    def set_visualizer(self, on):
+        self.settings["visualizer"] = bool(on)
+        self._save_settings()
+        if on:
+            self.viz.show()
+            self.bar.set_viz(self.settings["bar_visualizer"])
+            self.viz_timer.start(33)
+        else:
+            self.viz_timer.stop()
+            if self.analyzer:
+                self.analyzer.stop()
+                self.analyzer = None
+            self.viz.hide()
+            self.bar.set_viz(False)
+
+    def _viz_tick(self):
+        want = self._viz_source()
+        if self.analyzer is None or self.analyzer.source != want:
+            if self.analyzer:
+                self.analyzer.stop()
+            try:
+                from visualizer import Analyzer
+                self.analyzer = Analyzer(want)
+            except Exception as e:
+                self.analyzer = None
+                self.viz_btn.setChecked(False)
+                self.set_status(f"The visualizer couldn't start: {e}")
+                return
+        if self.analyzer.error:
+            err = self.analyzer.error
+            self.analyzer.stop()
+            self.analyzer = None
+            self.viz_btn.setChecked(False)
+            self.set_status(f"The visualizer couldn't hear the sound. {err}")
+            return
+        levels = self.analyzer.update()
+        self.viz.set_levels(levels)
+        self.bar.set_levels(levels)
+
+    def _bar_viz(self, on):
+        self.settings["bar_visualizer"] = bool(on)
+        self.bar.viz_wanted = bool(on)
+        self._save_settings()
+        self.bar.set_viz(on and self.viz_btn.isChecked())
+
     def _bar_look(self, colour, backdrop):
         self.settings["bar_colour"], self.settings["bar_backdrop"] = colour, backdrop
         self._save_settings()
@@ -1125,6 +1192,8 @@ class HumAlong(LiveModes, QMainWindow):
             self.np_thread.stop()
         if getattr(self, "_hotkeys", None):
             self._hotkeys.stop()
+        if self.analyzer:
+            self.analyzer.stop()
         super().closeEvent(e)
 
 

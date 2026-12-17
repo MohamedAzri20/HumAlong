@@ -21,6 +21,8 @@ class FloatingBar(QWidget):
     hidden_by_user = Signal()
     style_changed = Signal(int, int)      # font size, width
     look_changed = Signal(str, bool)      # colour mode ("auto"/"light"/"dark"), backdrop on/off
+    viz_toggled = Signal(bool)            # visualizer strip under the words on/off
+    VIZ_H = 26
 
     def __init__(self, font_size=16, width=620, family="Segoe UI", colour="auto", backdrop=False):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -30,6 +32,9 @@ class FloatingBar(QWidget):
         self.colour, self.backdrop = colour, backdrop
         self.auto_tone = "light"          # what "auto" picked last
         self.lines = ("", "♪  HumAlong", "")
+        self.show_viz = False             # set by the main window when the visualizer is on
+        self.viz_wanted = True            # user's choice (right-click menu)
+        self.levels = []
         self._drag = None
         self._hover = False
         self._layout = []                 # [(font, [text rows], current?)]
@@ -40,6 +45,17 @@ class FloatingBar(QWidget):
         self._probe.start(1000)
 
     # ------------------------------------------------------------------ text
+    def set_viz(self, on):
+        on = bool(on)
+        if on != self.show_viz:
+            self.show_viz = on
+            self._relayout()
+
+    def set_levels(self, levels):
+        self.levels = levels
+        if self.show_viz and self.isVisible():
+            self.update()
+
     def set_family(self, family):
         self.family = family
         self._relayout()
@@ -81,6 +97,8 @@ class FloatingBar(QWidget):
         h = 14
         for font, rows, _ in self._layout:
             h += QFontMetricsF(font).lineSpacing() * len(rows) + 4
+        if self.show_viz:
+            h += self.VIZ_H
         self.setFixedSize(self.bar_width, int(h + 10))
         self.update()
 
@@ -147,6 +165,10 @@ class FloatingBar(QWidget):
                 p.fillPath(path, cur_fill if current else other_fill)
                 y += fm.descent() + fm.leading()
             y += 4
+        if self.show_viz and self.levels:
+            from visualizer import paint_bars
+            paint_bars(p, QRectF(18, self.height() - self.VIZ_H - 8, self.width() - 36, self.VIZ_H),
+                       self.levels, alpha=210, radius=1.5)
 
     # ------------------------------------------------------------------ mouse
     def enterEvent(self, _):
@@ -214,6 +236,9 @@ class FloatingBar(QWidget):
         bd = QAction("Dark panel behind the words", m, checkable=True, checked=self.backdrop)
         bd.triggered.connect(lambda on: self._set_look(backdrop=on))
         m.addAction(bd)
+        vz = QAction("Visualizer under the words", m, checkable=True, checked=self.viz_wanted)
+        vz.triggered.connect(lambda on: self.viz_toggled.emit(on))
+        m.addAction(vz)
         m.addSeparator()
         hide = QAction("Hide bar  (Ctrl+Alt+L)", m)
         hide.triggered.connect(self._hide)

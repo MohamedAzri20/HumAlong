@@ -35,6 +35,7 @@ HumAlong from the Desktop or Start menu. `run-debug.bat` starts it with a consol
 | Sing along to a song playing around you (radio, TV, party) or in any app | Press **🎤 Listen**. The arrow next to it picks the microphone or the PC's own sound. With a free [AudD](https://dashboard.audd.io/) key it names the song and you can sing ahead; without one it shows live captions |
 | See Tamil, Hindi, Japanese, Korean… in English letters | **Aa English letters** |
 | Lyrics too late / too early | **◀ Earlier** / **Later ▶**, or Ctrl+Alt+[ and Ctrl+Alt+] from any app. Saved per song |
+| Music visualizer | **〰** turns moving bars on or off (in the window and under the words in the floating bar; right-click the bar to hide them there) |
 | Show / hide the floating bar | **🪟 Bar**, or Ctrl+Alt+L. Drag it anywhere; scroll on it to resize text; right-click for more |
 | Wrong song's lyrics | **🔎 Search** and type `Artist - Song` |
 | No lyrics found for a file | HumAlong lets Whisper write them automatically. **✍ Whisper** forces it |
@@ -75,6 +76,7 @@ HumAlong from the Desktop or Start menu. `run-debug.bat` starts it with a consol
 | `paths.py` | Where settings and lyrics are stored, version number |
 | `live.py` | Live listening with Whisper (captions, timing pasted lyrics, auto-sync) |
 | `align.py` | Matches what was heard to lyric lines |
+| `visualizer.py` | Music visualizer bars |
 | `live_modes.py` | Captions / paste / sync in the main window |
 | `listen.py` | 🎤 Listen: records a short clip and asks AudD which song and where in it |
 | `updater.py` | Checks GitHub for a newer release and installs it |
