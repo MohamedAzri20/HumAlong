@@ -22,5 +22,5 @@ if /i "%GPU%"=="gpu" .venv\Scripts\pip install --prefer-binary -r requirements-g
 echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0make_shortcuts.ps1"
 echo.
-echo Done. Open HumAlong from your Desktop or Start menu.
+echo Done. Open "HumAlong (source)" from your Desktop or Start menu.
 pause

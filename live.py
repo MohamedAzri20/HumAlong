@@ -36,6 +36,12 @@ class AudioTap(threading.Thread):
         import numpy as np
         try:
             import soundcard as sc
+        except ImportError:
+            self.error = ("Listening needs the 'soundcard' package, which isn't installed here. "
+                          "Run setup.bat again (or use the installed HumAlong).")
+            self.ready.set()
+            return
+        try:
             if sys.platform == "win32":
                 import ctypes
                 ctypes.windll.ole32.CoInitializeEx(None, 0)

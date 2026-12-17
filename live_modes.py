@@ -150,8 +150,11 @@ class LiveModes:
                 self.set_status(f"{payload}  {self.live_why}")
             return
         if kind == "error":
-            self.set_status(payload)
+            failed = self.live_kind
             self.stop_live(save=False)
+            if failed == "captions" or (failed == "paste" and not self.lines):
+                self.show_message("Couldn't listen to the song")
+            self.set_status(payload)
             return
         text, start, _end = payload
         raw = self.raw_pos_at(start)
